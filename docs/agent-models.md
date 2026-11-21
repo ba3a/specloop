@@ -29,7 +29,7 @@ Either key may be `"inherit"` or left out. That sets no requirement. An `agent` 
 |---|---|---|
 | `agents.tier` | `null` | Name of the tier the run uses. `null` means no tier. |
 | `agents.enforce` | `true` | Deny a main-session Agent call that does not carry the phase's settings (see [Enforcement](#enforcement)). |
-| `agents.maxDenials` | `2` | Reserved for enforcement: denials per attempt before the check gives up. |
+| `agents.maxDenials` | `2` | Denials per attempt before the check gives up and allows the call. |
 | `agents.escalateOnStall` | `true` | Reserved for escalation: move to the tier's `escalateTo` instead of stalling on `maxIterations`. |
 | `agents.escalateAfterRejects` | `2` | Reserved for escalation: rejections that move the run to the next tier. `0` turns it off. |
 | `agents.tiers` | `light`, `standard`, `heavy` | Named tiers. A tier has `escalateTo` (another tier) and `phases`, which maps a phase name to `{model, effort}`. |
@@ -60,7 +60,7 @@ With `agents.enforce: true`, PreToolUse checks every `Agent` call (and `Task`, t
 
 Calls from inside a subagent (hook input with `agent_id`) are never checked. `agents.enforce: false` keeps the instruction in the preamble and drops the check. An invalid `agents` block requires nothing and never fails the hook.
 
-Each denial is counted per attempt in `agentDenials` in `state.json`. Giving up after `agents.maxDenials` denials is not implemented yet. Enforcement under `claude --agent specloop-orchestrator` is unverified; see [The orchestrator agent route](delegation.md#the-orchestrator-agent-route).
+Each denial is counted per attempt in `agentDenials` in `state.json`. When the count in an attempt reaches `agents.maxDenials`, the next call is allowed, `state.agentSettings` records the attempt and the reason, and the history gets an entry with `agentSettings: "not applied"`. Later calls in that attempt are allowed without more denials. The phase's Stop message says that the settings were not applied and that the Claude Code version may lack the parameter. Enforcement starts again with the next attempt. Enforcement under `claude --agent specloop-orchestrator` is unverified; see [The orchestrator agent route](delegation.md#the-orchestrator-agent-route).
 
 ## Picking a tier
 

@@ -3564,7 +3564,12 @@ def run_gate(root, config, state, hook_input):
             print("[specloop] dropped the result of phase '%s': the workflow changed during the check" % phase,
                   file=sys.stderr)
             return None
+        note = agent_settings_note(config, current)
         result = apply_gate(root, config, current, outcome, hook_input)
+        if note and isinstance(result, dict):
+            key = "reason" if "reason" in result else "systemMessage"
+            if key in result:
+                result[key] = "%s\n\n%s" % (result[key], note)
         if result is not COMMIT_PENDING:
             current.pop("gate", None)
         elif head:
@@ -3721,18 +3726,33 @@ def deny(reason):
         "permissionDecisionReason": "[specloop] " + reason}}
 
 
-def count_agent_denial(root):
-    """Count one denied Agent call for the current attempt; a different attempt starts again at 1."""
-    def apply(state):
-        key = attempt_key(state)
-        previous = state.get("agentDenials")
-        count = previous.get("count", 0) if isinstance(previous, dict) and previous.get("attempt") == key else 0
-        state["agentDenials"] = {"attempt": key, "count": int(count) + 1}
-    update_state(root, apply)
+AGENT_GIVE_UP_NOTE = ("The agent settings were not applied in this attempt (%s). The Claude Code version may lack "
+                      "the model or effort parameter on the Agent tool.")
+
+
+def agent_settings_note(config, state):
+    """Note for the Stop message and the status output when enforcement gave up in the current attempt, else ""."""
+    try:
+        given_up = state.get("agentSettings")
+        if isinstance(given_up, dict) and given_up.get("attempt") == attempt_key(state):
+            return AGENT_GIVE_UP_NOTE % given_up.get("reason", "no reason recorded")
+    except Exception:
+        pass
+    return ""
+
+
+def agent_call_reason(config, state, required):
+    args = ["subagent_type %s" % phase_subagent(config, state)]
+    args.extend("%s %s" % (key, required[key]) for key in ("model", "effort") if key in required)
+    return "phase '%s' needs fixed agent settings: call the Agent tool again with %s." % (
+        state["phase"], ", ".join(args[:-1]) + " and " + args[-1] if len(args) > 1 else args[0])
 
 
 def check_agent_call(root, config, state, tool_input):
-    """Deny reason for a main-session Agent call that does not carry the phase's required model and effort."""
+    """Deny reason for a main-session Agent call that does not carry the phase's required model and effort.
+
+    Counts the denial per attempt. After agents.maxDenials denials the call is allowed and the give-up is
+    recorded in the state and the history; the next attempt enforces again."""
     required = effective_agent(config, state)
     if not required:
         return None
@@ -3746,11 +3766,23 @@ def check_agent_call(root, config, state, tool_input):
         ok = isinstance(effort, str) and effort == required["effort"]
     if ok:
         return None
-    count_agent_denial(root)
-    args = ["subagent_type %s" % phase_subagent(config, state)]
-    args.extend("%s %s" % (key, required[key]) for key in ("model", "effort") if key in required)
-    return "phase '%s' needs fixed agent settings: call the Agent tool again with %s." % (
-        state["phase"], ", ".join(args[:-1]) + " and " + args[-1] if len(args) > 1 else args[0])
+    reason = agent_call_reason(config, state, required)
+    limit = config["agents"].get("maxDenials", 2)
+
+    def apply(current):
+        key = attempt_key(current)
+        previous = current.get("agentDenials")
+        count = previous.get("count", 0) if isinstance(previous, dict) and previous.get("attempt") == key else 0
+        if count < limit:
+            current["agentDenials"] = {"attempt": key, "count": int(count) + 1}
+            return reason
+        given_up = current.get("agentSettings")
+        if isinstance(given_up, dict) and given_up.get("attempt") == key:
+            raise Unchanged()
+        current["agentSettings"] = {"attempt": key, "reason": reason}
+        add_history(current, None, phase=current.get("phase"), agentSettings="not applied", reason=reason)
+        return None
+    return update_state(root, apply)
 
 
 def handle_pretool(root, hook_input):

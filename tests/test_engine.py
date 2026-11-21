@@ -1010,7 +1010,8 @@ class EngineTest(unittest.TestCase):
         return out["hookSpecificOutput"]["permissionDecisionReason"] if out else None
 
     def test_agent_call_with_wrong_or_missing_settings_is_denied(self):
-        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku", "effort": "high"}}}})
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku", "effort": "high"}}},
+                         "agents": {"maxDenials": 100}})
         self.start()
         for tool in ("Agent", "Task"):
             for args in ({}, {"model": "opus", "effort": "high"}, {"model": "haiku"}, {"model": "haiku", "effort": "low"}):
@@ -1058,6 +1059,42 @@ class EngineTest(unittest.TestCase):
         workflow.update_state(self.root, next_attempt)
         self.agent_call(model="opus")
         self.assertEqual({"attempt": workflow.attempt_key(self.state()), "count": 1}, self.state()["agentDenials"])
+
+    def next_attempt(self):
+        def bump(state):
+            state["attempt"] = state.get("attempt", 0) + 1
+        workflow.update_state(self.root, bump)
+
+    def test_enforcement_gives_up_after_max_denials_and_resets_on_a_new_attempt(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}},
+                         "agents": {"maxDenials": 2}})
+        self.start()
+        self.assertIsNotNone(self.agent_call(model="opus"))
+        self.assertIsNotNone(self.agent_call(model="opus"))
+        self.assertIsNone(self.agent_call(model="opus"))
+        self.assertIsNone(self.agent_call(model="opus"))
+        state = self.state()
+        key = workflow.attempt_key(state)
+        self.assertEqual(key, state["agentSettings"]["attempt"])
+        self.assertIn("model haiku", state["agentSettings"]["reason"])
+        entries = [h for h in state["history"] if h.get("agentSettings") == "not applied"]
+        self.assertEqual(1, len(entries))
+        self.assertIn("model haiku", entries[0]["reason"])
+        self.assertIn("Claude Code version", workflow.agent_settings_note(workflow.load_config(self.root), state))
+        self.next_attempt()
+        self.assertEqual("", workflow.agent_settings_note(workflow.load_config(self.root), self.state()))
+        self.assertIsNotNone(self.agent_call(model="opus"))
+        self.assertEqual(1, self.state()["agentDenials"]["count"])
+
+    def test_stop_message_notes_unapplied_agent_settings(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}},
+                         "agents": {"maxDenials": 1}})
+        self.start()
+        self.agent_call(model="opus")
+        self.agent_call(model="opus")
+        out = workflow.handle_stop(self.root, {"session_id": "s1"})
+        text = out.get("reason") or out.get("systemMessage") or ""
+        self.assertIn("Claude Code version", text)
 
     def test_local_config_picks_a_tier_and_null_removes_one(self):
         self.write_local_config(json.dumps({"agents": {"tier": "light", "tiers": {"heavy": None}}}))
