@@ -24,4 +24,8 @@ specs/
 .claude/commands/sl-spec.md
 .claude/commands/sl-status.md
 .claude/commands/sl-update.md
+.claude/agents/specloop-implementer.md
+.claude/agents/specloop-orchestrator.md
+.claude/agents/specloop-planner.md
+.claude/agents/specloop-reviewer.md
 # <<< specloop
