@@ -3661,7 +3661,7 @@ def apply_gate(root, config, state, outcome, hook_input):
         else:
             reason = "Phase '%s' is not complete yet. %s\n\nKeep working on phase '%s'.\n\n%s" % (
                 phase, details, phase, phase_instructions(root, config, state))
-    return block_or_stall(root, config, state, phase, reason)
+    return block_or_stall(root, config, state, phase, reason, session)
 
 
 def pause_for_broken_gate(config, state, session, outcome):
@@ -3676,9 +3676,43 @@ def pause_for_broken_gate(config, state, session, outcome):
             outcome["details"], phase, cmd_name(config, "go"), cmd_name(config, "advance")))}
 
 
-def block_or_stall(root, config, state, phase, reason):
-    """Block the stop with `reason`, or stall when the iteration limit is reached."""
+def escalate(root, config, state, session, reason):
+    """Move a stalled run to the escalateTo tier of its run tier. Return the Stop result, or None when the run
+    does not escalate (escalateOnStall off, no tier, a tier with no escalateTo). Keeps the working tree."""
+    try:
+        agents = config.get("agents")
+        tier = run_tier(config, state)
+        if not tier or not agents.get("escalateOnStall", True):
+            return None
+        target = agents["tiers"][tier].get("escalateTo")
+        if not target:
+            return None
+    except Exception:
+        return None
+    phase = state["phase"]
+    iterations = state.get("iter", 0)
+    state["tier"] = target
+    state["iter"] = 0
+    state["lastFailure"] = None
+    if in_step(state) and not in_replan(config, state):
+        restart = config["feature"].get("stepInitialPhase", "implement")
+    else:
+        restart = phase
+    new_attempt(root, config, state)
+    enter_phase(root, config, state, restart)
+    add_history(state, session, phase=phase, result="escalated", **{"from": tier, "to": target, "reason": reason})
+    return {"decision": "block", "reason": (
+        "Escalated from tier %s to tier %s after %d iterations in phase '%s'. The model cost changes.\n\n%s" % (
+            tier, target, iterations, phase, phase_prompt(root, config, state)))}
+
+
+def block_or_stall(root, config, state, phase, reason, session=None):
+    """Block the stop with `reason`, or escalate or stall when the iteration limit is reached."""
     if state["iter"] >= config.get("maxIterations", 15):
+        escalated = escalate(root, config, state, session, "stalled after %d iterations in phase '%s'" % (
+            state["iter"], phase))
+        if escalated:
+            return escalated
         state["status"] = "stalled"
         return {"systemMessage": "[specloop] stalled after %d iterations in phase '%s'. "
                                  "Inspect, then run %s to resume or %s to skip the phase." % (
@@ -3711,7 +3745,7 @@ def apply_commit(root, config, state, commit, before, hook_input):
     drives = state.get("status") == "active" and is_owner(state, hook_input)
     if kind == "failed":
         reason = commit_failed_reason(config, root, state, label, text)
-        return block_or_stall(root, config, state, before["phase"], reason) if drives else {
+        return block_or_stall(root, config, state, before["phase"], reason, hook_input.get("session_id")) if drives else {
             "systemMessage": "[specloop] committing %s failed; see %s." % (label.lower(), _rel("run", FAILURE_FILE))}
     if kind in ("done", "paused") or not drives:
         return {"systemMessage": "[specloop] " + text}

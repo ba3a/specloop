@@ -60,7 +60,7 @@ Each step runs through `feature.stepPhases`, starting at `feature.stepInitialPha
 
 When a step starts, the engine marks it `active`, resets the iteration counter, and moves the previous step's `run/last-failure.md` (and any `run/review*.md` from a fixed `check.path`) into `run/steps/<id>/`. Reviews stay in `run/attempts/` (see [Review attempts](review-attempts.md)). Status and commit changes are written both to `run/steps.json` and to `approvedSteps`.
 
-A step can reveal that the rest of the plan is wrong; see [Replanning](replanning.md).
+A step can reveal that the rest of the plan is wrong; see [Replanning](replanning.md). A step that reaches `maxIterations` can move to a stronger model tier and restart at `feature.stepInitialPhase`; see [Escalation on stall](agent-models.md#escalation-on-stall).
 
 ## Commits
 

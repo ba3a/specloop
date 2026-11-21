@@ -30,7 +30,7 @@ Either key may be `"inherit"` or left out. That sets no requirement. An `agent` 
 | `agents.tier` | `null` | Name of the tier the run uses. `null` means no tier. |
 | `agents.enforce` | `true` | Deny a main-session Agent call that does not carry the phase's settings (see [Enforcement](#enforcement)). |
 | `agents.maxDenials` | `2` | Denials per attempt before the check gives up and allows the call. |
-| `agents.escalateOnStall` | `true` | Reserved for escalation: move to the tier's `escalateTo` instead of stalling on `maxIterations`. |
+| `agents.escalateOnStall` | `true` | Move to the tier's `escalateTo` instead of stalling on `maxIterations` (see [Escalation on stall](#escalation-on-stall)). |
 | `agents.escalateAfterRejects` | `2` | Reserved for escalation: rejections that move the run to the next tier. `0` turns it off. |
 | `agents.tiers` | `light`, `standard`, `heavy` | Named tiers. A tier has `escalateTo` (another tier) and `phases`, which maps a phase name to `{model, effort}`. |
 
@@ -47,6 +47,17 @@ An invalid `agents` block or `agent` key makes `/sl-go` refuse to start and prin
 | `heavy` | opus, high | opus, high | opus, xhigh | none |
 
 Review never runs below `sonnet`. A cheap implementer, a strong reviewer and the [quality gates](quality-gates.md) are where the savings are safe.
+
+## Escalation on stall
+
+When a run reaches `maxIterations`, the engine stalls it. With `agents.escalateOnStall: true`, a run whose tier has an `escalateTo` moves to that tier instead:
+
+- `state.tier` becomes the target tier, the iteration counter is 0, and a new attempt starts. The working tree is untouched (no stash, reset or checkout).
+- The run restarts at the phase it stalled in. In a feature-mode step it restarts at `feature.stepInitialPhase`, as a [replan](replanning.md) does.
+- The history gets an `escalated` entry with `from`, `to` and `reason`.
+- The Stop message starts with a line that names both tiers, for example: `Escalated from tier light to tier standard after 15 iterations in phase 'implement'. The model cost changes.` The new phase prompt follows.
+
+The new tier lasts for the rest of the run. A failing `block` [quality gate](quality-gates.md) uses an iteration like any failed check, so it can lead to escalation. A broken gate pauses the run and never escalates. A run with no tier, with `escalateOnStall: false`, or on a tier without `escalateTo` (such as `heavy`) stalls as before.
 
 ## Where the settings show
 

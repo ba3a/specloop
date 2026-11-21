@@ -186,6 +186,93 @@ class EngineTest(unittest.TestCase):
         self.assertNotIn("decision", out or {})
         self.assertEqual("done", self.state()["status"])
 
+    # --- escalation on stall ---------------------------------------------------------
+
+    def escalation_project(self, tier="light", check="exit 1", agents=None, quality=None, max_iterations=2):
+        config = {"maxIterations": max_iterations, "agents": dict({"tier": tier}, **(agents or {})),
+                  "phases": {"implement": {"check": {"type": "command", "command": check}}}}
+        if quality:
+            config["quality"] = quality
+        self.set_config(config)
+        self.start()
+        self.write_run("plan.md", "plan")
+        workflow.handle_stop(self.root, {})  # plan -> implement
+        self.assertEqual("implement", self.state()["phase"])
+
+    def stall_at_limit(self):
+        def at_limit(state):
+            state["iter"] = 1
+        workflow.update_state(self.root, at_limit)
+        return workflow.handle_stop(self.root, {})
+
+    def test_stall_on_tier_light_escalates_to_standard(self):
+        self.escalation_project()
+        attempt = self.state().get("attempt", 0)
+        out = self.stall_at_limit()
+        self.assertEqual("block", out["decision"])
+        first = out["reason"].splitlines()[0]
+        self.assertIn("tier light", first)
+        self.assertIn("tier standard", first)
+        state = self.state()
+        self.assertEqual(("active", "standard", "implement", 0), (
+            state["status"], state["tier"], state["phase"], state["iter"]))
+        self.assertIsNone(state["lastFailure"])
+        self.assertEqual(attempt + 1, state["attempt"])
+        entry = state["history"][-1]
+        self.assertEqual(("escalated", "light", "standard"), (entry["result"], entry["from"], entry["to"]))
+        self.assertIn("implement", entry["reason"])
+
+    def test_escalation_goes_on_to_heavy_and_then_stalls(self):
+        self.escalation_project()
+        self.stall_at_limit()
+        self.assertEqual("heavy", (self.stall_at_limit() and self.state())["tier"])
+        out = self.stall_at_limit()
+        self.assertIn("stalled", out["systemMessage"])
+        self.assertEqual(("stalled", "heavy"), (self.state()["status"], self.state()["tier"]))
+
+    def test_no_escalation_without_tier_target_or_switch(self):
+        for kwargs in ({"tier": None}, {"tier": "heavy"}, {"agents": {"escalateOnStall": False}},
+                       {"tier": "solo", "agents": {"tiers": {"solo": {}}}}):
+            with self.subTest(kwargs=kwargs):
+                workflow.cmd_reset(self.root)
+                self.escalation_project(**kwargs)
+                out = self.stall_at_limit()
+                self.assertIn("stalled", out["systemMessage"])
+                self.assertEqual("stalled", self.state()["status"])
+                self.assertNotIn("escalated", [h.get("result") for h in self.state()["history"]])
+
+    def test_failing_block_gate_can_escalate(self):
+        self.escalation_project(check="exit 0", quality={"gates": {"lint": {"command": "exit 1"}}})
+        out = self.stall_at_limit()
+        self.assertEqual("block", out["decision"])
+        self.assertEqual("standard", self.state()["tier"])
+
+    def test_broken_gate_never_escalates(self):
+        self.escalation_project(check="exit 0", quality={"gates": {"lint": {"command": "exit 127"}}})
+        out = self.stall_at_limit()
+        self.assertNotIn("decision", out)
+        state = self.state()
+        self.assertEqual("paused", state["status"])
+        self.assertNotIn("tier", state)
+
+    def test_changed_gate_mark_drops_escalation(self):
+        self.escalation_project()
+        original = workflow.evaluate_gate
+
+        def evaluate_then_change(root, config, state):
+            outcome = original(root, config, state)
+            workflow.update_state(root, lambda current: current.update(attempt=current.get("attempt", 0) + 1))
+            return outcome
+
+        def at_limit(state):
+            state["iter"] = 1
+        workflow.update_state(self.root, at_limit)
+        with mock.patch.object(workflow, "evaluate_gate", evaluate_then_change):
+            self.assertIsNone(workflow.handle_stop(self.root, {}))
+        state = self.state()
+        self.assertNotIn("tier", state)
+        self.assertEqual(1, state["iter"])
+
     def test_stalls_after_max_iterations_and_go_resumes(self):
         self.set_test_command("exit 0", max_iterations=2)
         self.start()
@@ -2173,6 +2260,42 @@ class FeatureModeTest(unittest.TestCase):
     def assertWipSurvives(self):
         self.assertTrue(os.path.exists(os.path.join(self.root, "wip.py")))
         self.assertIn("wip.py", self.git("status", "--porcelain", "--untracked-files=all"))
+
+    # --- escalation on stall ---------------------------------------------------------
+
+    def test_stalled_step_escalates_and_restarts_at_step_initial_phase(self):
+        self.set_config({"maxIterations": 2, "agents": {"tier": "light"},
+                         "phases": {"implement": {"check": {"type": "command", "command": "exit 1"}}}})
+        self.start()
+        self.pass_planning(self.two_steps())
+        workflow.cmd_go(self.root)
+        self.write("wip.py", "work = 1\n")
+        workflow.handle_stop(self.root, {})
+        attempt = self.state()["attempt"]
+        out = workflow.handle_stop(self.root, {})
+        self.assertEqual("block", out["decision"])
+        first = out["reason"].splitlines()[0]
+        self.assertIn("tier light", first)
+        self.assertIn("tier standard", first)
+        state = self.state()
+        self.assertEqual(("active", "standard", "implement", 0, 1), (
+            state["status"], state["tier"], state["phase"], state["iter"], state["stepId"]))
+        self.assertEqual(attempt + 1, state["attempt"])
+        self.assertEqual("escalated", state["history"][-1]["result"])
+        self.assertTrue(os.path.exists(os.path.join(self.root, "wip.py")))
+
+    def test_stalled_review_escalates_back_to_step_initial_phase(self):
+        self.set_config({"maxIterations": 2, "agents": {"tier": "light"},
+                         "phases": {"implement": {"check": {"type": "command", "command": "exit 0"}}}})
+        self.start()
+        self.pass_planning(self.two_steps())
+        workflow.cmd_go(self.root)
+        self.write("a.py", "a = 1\n")
+        workflow.handle_stop(self.root, {})  # implement -> review
+        self.assertEqual("review", self.state()["phase"])
+        out = workflow.handle_stop(self.root, {})  # no verdict, the limit is reached
+        self.assertIn("tier standard", out["reason"].splitlines()[0])
+        self.assertEqual(("implement", 0), (self.state()["phase"], self.state()["iter"]))
 
     def test_replan_request_stalls_by_default(self):
         self.approve(implement_command="echo tests-$((40+2)); exit 1")
