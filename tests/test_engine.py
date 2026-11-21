@@ -1161,6 +1161,58 @@ class EngineTest(unittest.TestCase):
                          workflow.unused_tier_entries(config))
         self.assertEqual([], workflow.unused_tier_entries({"agents": 5}))
 
+    def test_agent_status_lines_are_empty_without_tier_and_keys(self):
+        config = self.agents_config()
+        self.assertEqual([], workflow.agent_status_lines(config, {"mode": "single", "phase": "plan"}))
+        self.assertEqual([], workflow.agent_status_lines(config, {"mode": "feature", "phase": "feature-plan"}))
+
+    def test_agent_status_lines_single_mode(self):
+        config = self.agents_config({"tier": "light"}, {"implement": {"delegate": True}})
+        config["agents"]["tiers"]["light"]["phases"]["ghost"] = {"model": "haiku"}
+        state = {"mode": "single", "phase": "plan", "history": [
+            {"result": "escalated", "from": "light", "to": "standard", "reason": "stalled"},
+            {"result": "escalated", "from": "standard", "to": "heavy", "reason": "2 rejections"}],
+            "tier": "heavy", "agentSettings": {"attempt": "1-2", "reason": "denied 3 times"}}
+        lines = workflow.agent_status_lines(config, state)
+        self.assertEqual("agents: tier heavy", lines[0])
+        self.assertEqual("agents: escalated from tier standard to tier heavy (2 rejections)", lines[1])
+        self.assertIn("agent phase implement: model opus, effort high", lines)
+        self.assertIn("agents: unused tier entry light.ghost (no delegated phase of that name)", lines)
+        self.assertEqual("agents: settings not applied in attempt 1-2 (denied 3 times)", lines[-1])
+
+    def test_agent_status_lines_feature_mode_and_no_tier(self):
+        config = self.agents_config({"tier": "light"})
+        lines = workflow.agent_status_lines(config, {"mode": "feature", "phase": "feature-plan"})
+        self.assertEqual("agents: tier light", lines[0])
+        self.assertTrue(any(line.startswith("agent plan ") for line in lines))
+        self.assertIn("agent step implement: model haiku, effort high", lines)
+        config["agents"]["tier"] = None
+        config["phases"]["plan"]["delegate"] = True
+        config["phases"]["implement"]["delegate"] = True
+        config["phases"]["implement"]["agent"] = {"effort": "low"}
+        lines = workflow.agent_status_lines(config, {"mode": "single", "phase": "plan"})
+        self.assertEqual(["agents: tier -", "agent phase plan: -", "agent phase implement: effort low"],
+                         [line for line in lines if line.startswith(("agents: tier", "agent phase plan",
+                                                                    "agent phase implement"))])
+
+    def test_agent_status_lines_survive_a_malformed_block(self):
+        for bad in (5, {"tiers": []}, {"bogus": 1}):
+            config = self.agents_config()
+            config["agents"] = bad
+            lines = workflow.agent_status_lines(config, {"mode": "single", "phase": "plan"})
+            self.assertEqual("agents: invalid, settings are not applied", lines[0])
+            self.assertGreater(len(lines), 1)
+        self.assertEqual(1, len(workflow.agent_status_lines(None, {})))
+
+    def test_status_appends_agent_lines_only_when_in_use(self):
+        self.set_config({})
+        self.start()
+        plain = workflow.cmd_status(self.root)
+        self.assertNotIn("agents:", plain)
+        self.set_config({"agents": {"tier": "light"}, "phases": {"implement": {"delegate": True}}})
+        self.assertEqual(plain, workflow.cmd_status(self.root).split("\nagents: tier")[0])
+        self.assertIn("\nagents: tier light", workflow.cmd_status(self.root))
+
     def agent_call(self, tool="Agent", agent_id=None, **tool_input):
         hook_input = {"tool_name": tool, "tool_input": tool_input}
         if agent_id:

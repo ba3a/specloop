@@ -75,6 +75,18 @@ The orchestrator preamble (`phases/delegate.md`) has an `{agent_settings}` place
 
 The context header shows the same settings and the run tier after the phase name: `phase=implement (haiku, effort high, tier light)`. It shows `(tier light)` when the tier sets nothing for the phase, and it is unchanged when no setting and no tier applies.
 
+## Status
+
+`/sl-status` appends lines when a tier is set or a phase has an `agent` key, and prints nothing extra otherwise:
+
+- `agents: tier light` (`-` when the run has no tier).
+- `agents: escalated from tier light to tier standard (2 rejections)`, from the latest `escalated` history entry.
+- `agent phase implement: model haiku, effort high` per delegated phase of the graph in use (`agent plan <phase>` and `agent step <phase>` in feature mode); `-` when nothing is set.
+- `agents: unused tier entry light.ghost ...` for a tier entry that names a phase that does not exist or is not delegated.
+- `agents: settings not applied in attempt ...` after [enforcement gave up](#enforcement).
+
+An invalid `agents` block prints `agents: invalid, settings are not applied` and each validation error; the command does not fail.
+
 ## Enforcement
 
 With `agents.enforce: true`, PreToolUse checks every `Agent` call (and `Task`, the name older Claude Code versions use) that the owner's main session makes while the run is `active` in a delegated phase with settings. A call whose `model` differs from the required one (names compare case-insensitively), whose `effort` differs, or that leaves a required one out is denied. The reason names the `subagent_type`, `model` and `effort` to pass, so Claude can retry.

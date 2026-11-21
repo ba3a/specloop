@@ -4219,11 +4219,12 @@ def cmd_status(root):
     state = load_state(root)
     if not state:
         return "No workflow state."
-    late = late_reviews(root, load_config(root), state)
-    quality = quality_status_lines(state)
+    config = load_config(root)
+    late = late_reviews(root, config, state)
+    extra = quality_status_lines(state) + agent_status_lines(config, state)
     if is_feature(state):
-        return "\n".join([feature_status(root, state)] + late + quality)
-    return "\n".join([json.dumps(dict(state, lateReviews=late) if late else state, indent=2)] + quality)
+        return "\n".join([feature_status(root, state)] + late + extra)
+    return "\n".join([json.dumps(dict(state, lateReviews=late) if late else state, indent=2)] + extra)
 
 
 def feature_status(root, state):
@@ -4297,6 +4298,60 @@ def quality_status_lines(state):
         return lines
     except Exception as e:
         return ["quality: unknown (%s)" % e]
+
+
+def _settings_text(settings):
+    parts = ["%s %s" % (key, settings[key]) for key in ("model", "effort") if key in settings]
+    return ", ".join(parts) or "-"
+
+
+def _agent_graph_lines(config, state):
+    """One line per delegated phase of the graphs the run uses: its effective settings."""
+    feature = is_feature(state)
+    probes = [("phase", {"mode": state.get("mode")}, config.get("phases"))]
+    if feature:
+        probes = [("plan", {"mode": "feature"}, config["feature"].get("planPhases")),
+                  ("step", {"mode": "feature", "stepId": "1"}, config["feature"].get("stepPhases"))]
+    lines = []
+    for label, probe, graph in probes:
+        for name, entry in (graph or {}).items():
+            if not isinstance(entry, dict) or not entry.get("delegate"):
+                continue
+            probe_state = dict(probe, phase=name, tier=state.get("tier"))
+            lines.append("agent %s %s: %s" % (label, name, _settings_text(effective_agent(config, probe_state))))
+    return lines
+
+
+def agent_status_lines(config, state):
+    """Lines of /status on agent settings: the tier, the escalation, the settings of each delegated phase, unused
+    tier entries and the not-applied note. Empty when no tier and no phase `agent` key is in use. Never raises."""
+    try:
+        errors = validate_agents(config)
+        graphs = [g for _, g in _phase_graphs(config)]
+        keyed = any(isinstance(p, dict) and "agent" in p for g in graphs for p in g.values())
+        tier = run_tier(config, state)
+        if not errors and not keyed and not tier:
+            return []
+        if errors:
+            return ["agents: invalid, settings are not applied"] + ["agents error: %s" % e for e in errors]
+        lines = ["agents: tier %s" % (tier or "-")]
+        history = state.get("history")
+        escalated = [h for h in (history if isinstance(history, list) else [])
+                     if isinstance(h, dict) and h.get("result") == "escalated"]
+        if escalated:
+            last = escalated[-1]
+            lines.append("agents: escalated from tier %s to tier %s (%s)" % (
+                last.get("from"), last.get("to"), last.get("reason")))
+        lines += _agent_graph_lines(config, state)
+        lines += ["agents: unused tier entry %s.%s (no delegated phase of that name)" % pair
+                  for pair in unused_tier_entries(config)]
+        given_up = state.get("agentSettings")
+        if isinstance(given_up, dict):
+            lines.append("agents: settings not applied in attempt %s (%s)" % (
+                given_up.get("attempt"), given_up.get("reason")))
+        return lines
+    except Exception as e:
+        return ["agents: unknown (%s)" % e]
 
 
 def relative_age(stamp):
