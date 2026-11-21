@@ -78,6 +78,7 @@ Delegation is an instruction to the main session, not a guarantee; see [Hacks an
 
 ## See also
 
+- [Model and effort per phase](agent-models.md): choose the subagent's model and effort.
 - [Feature mode](feature-mode.md): the default user of delegated phases.
 - [Phases](phases.md): the `delegate` and `subagent` fields in the phase graph and the instruction placeholders.
 - [Hacks and limitations](limitations.md): what delegation cannot guarantee.

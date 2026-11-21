@@ -6,7 +6,7 @@ The single-mode workflow is a graph of phases in the `phases` key of the [config
 
 ## The phase graph
 
-Each phase has `next` (a phase name or `done`), an optional `allowEdits` list of path prefixes (omit it to allow all edits), an optional `instructions` file, an optional `delegate` flag and an optional `subagent` name (see [Delegating a phase](delegation.md) and [Choosing the subagent](delegation.md#choosing-the-subagent)) and an optional `check`.
+Each phase has `next` (a phase name or `done`), an optional `allowEdits` list of path prefixes (omit it to allow all edits), an optional `instructions` file, an optional `delegate` flag and an optional `subagent` name (see [Delegating a phase](delegation.md) and [Choosing the subagent](delegation.md#choosing-the-subagent)), an optional `agent` object with `model` and `effort` for a delegated phase (see [Model and effort per phase](agent-models.md#the-phase-agent-key)) and an optional `check`.
 
 ## Check types
 
@@ -56,5 +56,6 @@ Whenever a check or a quality gate fails or a review requests changes, the full 
 - [How it works](how-it-works.md): the shipped phases and what the hooks do with them.
 - [Review attempts](review-attempts.md): `{attempt_dir}`, `{review_file}` and late reviews.
 - [Delegating a phase](delegation.md): the `delegate` flag and the phase brief.
+- [Model and effort per phase](agent-models.md): the `agent` key and the tiers.
 - [Feature mode](feature-mode.md): the step phases and the `commit` pseudo-phase.
 - [Quality gates](quality-gates.md): named checks that a phase runs after its `check`.

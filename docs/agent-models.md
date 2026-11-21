@@ -1,0 +1,71 @@
+[Documentation](README.md) › Model and effort per phase
+
+# Model and effort per phase
+
+A project can choose which model and reasoning effort each delegated phase's subagent uses. Easy work then runs on cheaper models and hard work gets a stronger one.
+
+Only [delegated phases](delegation.md) can be steered. Hooks cannot change the main session's model. In a delegated phase the main session only starts one subagent, and the subagent does the work, so its model can be chosen. In [feature mode](feature-mode.md) every shipped phase is delegated; in single mode only phases with `delegate: true` are.
+
+With no tier chosen and no `agent` key, nothing is required and specloop behaves as before.
+
+## The phase `agent` key
+
+Any delegated phase in `phases`, `feature.planPhases` or `feature.stepPhases` may have an `agent` key:
+
+```json
+"implement": { "delegate": true, "agent": { "model": "sonnet", "effort": "medium" } }
+```
+
+| Key | Values | Meaning |
+|---|---|---|
+| `model` | a name matching `^[A-Za-z0-9][A-Za-z0-9._\[\]-]*$`, such as `haiku`, `sonnet`, `opus` | Passed to the Agent tool as it is, so a new alias needs no specloop release. |
+| `effort` | `low`, `medium`, `high`, `xhigh`, `max` | Reasoning effort of the subagent. |
+
+Either key may be `"inherit"` or left out. That sets no requirement. An `agent` key on a phase that is not delegated is an error, because the main session's model cannot be set.
+
+## The `agents` block
+
+| Key | Default | Meaning |
+|---|---|---|
+| `agents.tier` | `null` | Name of the tier the run uses. `null` means no tier. |
+| `agents.enforce` | `true` | Reserved for enforcement of the settings. |
+| `agents.maxDenials` | `2` | Reserved for enforcement: denials per attempt before the check gives up. |
+| `agents.escalateOnStall` | `true` | Reserved for escalation: move to the tier's `escalateTo` instead of stalling on `maxIterations`. |
+| `agents.escalateAfterRejects` | `2` | Reserved for escalation: rejections that move the run to the next tier. `0` turns it off. |
+| `agents.tiers` | `light`, `standard`, `heavy` | Named tiers. A tier has `escalateTo` (another tier) and `phases`, which maps a phase name to `{model, effort}`. |
+
+The **run's tier** is `state.tier` when set, else `agents.tier`. The **effective settings** of a phase are its `agent` key, with each field replaced by the run tier's entry for that phase name when the entry sets it. A tier entry matches by phase name in the active graph, so `implement` applies to the single-mode phase and to the step phase alike. An entry for a phase that does not exist or is not delegated is ignored.
+
+An invalid `agents` block or `agent` key makes `/sl-go` refuse to start and print the errors; a hook that meets one requires nothing.
+
+## Shipped tiers
+
+| Tier | `feature-plan` | `implement` | `review` | `escalateTo` |
+|---|---|---|---|---|
+| `light` | sonnet, medium | haiku, high | sonnet, high | `standard` |
+| `standard` | sonnet, high | sonnet, medium | sonnet, high | `heavy` |
+| `heavy` | opus, high | opus, high | opus, xhigh | none |
+
+Review never runs below `sonnet`. A cheap implementer, a strong reviewer and the [quality gates](quality-gates.md) are where the savings are safe.
+
+## Picking a tier
+
+For a project, set the tier in `.claude/specloop/config.json`:
+
+```json
+{ "agents": { "tier": "standard" } }
+```
+
+For yourself, set it in `.claude/specloop/config.local.json`, which wins over `config.json` (see [Personal configuration](configuration.md#personal-configuration-configlocaljson)):
+
+```json
+{ "agents": { "tier": "light" } }
+```
+
+Both files merge over the defaults, so one phase of one tier can change on its own. Set a tier to `null` to remove it.
+
+## See also
+
+- [Delegating a phase](delegation.md): the `delegate` flag, the phase brief and the subagent.
+- [Configuration](configuration.md): the `agents` key among the top-level keys.
+- [Phases](phases.md): the `agent` key in the phase graph.

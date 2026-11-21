@@ -837,6 +837,141 @@ class EngineTest(unittest.TestCase):
         self.assertTrue(any("feature.stepPhases.review.subagent" in e for e in errors))
         self.assertTrue(any("feature.planPhases.feature-plan.subagent" in e for e in errors))
 
+    # --- agents: model and effort per phase ------------------------------------------
+
+    def agents_config(self, agents=None, phases=None):
+        config = workflow.load_config(self.root)
+        if agents is not None:
+            config["agents"] = workflow.deep_merge(config["agents"], agents)
+        if phases:
+            config["phases"] = workflow.deep_merge(config["phases"], phases)
+        return config
+
+    def test_agents_defaults_are_valid(self):
+        config = workflow.load_config(self.root)
+        self.assertEqual([], workflow.validate_agents(config))
+        self.assertEqual([], workflow.validate_config(config))
+        self.assertIsNone(config["agents"]["tier"])
+        self.assertEqual("standard", config["agents"]["tiers"]["light"]["escalateTo"])
+        self.assertEqual({}, workflow.effective_agent(config, {"mode": "single", "phase": "implement"}))
+
+    def test_validate_agents_reports_each_error_class(self):
+        cases = {
+            "agents has an unknown key": {"agents": {"bogus": 1}},
+            "agents.enforce": {"agents": {"enforce": "yes"}},
+            "agents.maxDenials": {"agents": {"maxDenials": -1}},
+            "agents.tiers must be": {"agents": {"tiers": []}},
+            "agents.tiers.x must be an object": {"agents": {"tiers": {"x": 5}}},
+            "agents.tiers.light has an unknown key": {"agents": {"tiers": {"light": {"foo": 1}}}},
+            "agents.tiers.light.phases must be": {"agents": {"tiers": {"light": {"phases": 3}}}},
+            "agents.tiers.light.phases.review must be": {"agents": {"tiers": {"light": {"phases": {"review": 3}}}}},
+            "agents.tiers.light.phases.review has an unknown key":
+                {"agents": {"tiers": {"light": {"phases": {"review": {"x": 1}}}}}},
+            "agents.tiers.light.phases.review.model":
+                {"agents": {"tiers": {"light": {"phases": {"review": {"model": "-bad"}}}}}},
+            "agents.tiers.light.phases.review.effort":
+                {"agents": {"tiers": {"light": {"phases": {"review": {"effort": "ultra"}}}}}},
+            "agents.tier is": {"agents": {"tier": "nope"}},
+            "agents.tiers.light.escalateTo": {"agents": {"tiers": {"light": {"escalateTo": "nope"}}}},
+            "loops back": {"agents": {"tiers": {"heavy": {"escalateTo": "light"}}}},
+            "phases.implement.agent.model": {"phases": {"implement": {"delegate": True, "agent": {"model": ""}}}},
+            "phases.implement.agent.effort": {"phases": {"implement": {"delegate": True, "agent": {"effort": 5}}}},
+            "phases.implement.agent must be": {"phases": {"implement": {"delegate": True, "agent": "sonnet"}}},
+            "is not delegated": {"phases": {"implement": {"agent": {"model": "haiku"}}}},
+        }
+        for fragment, change in cases.items():
+            config = self.agents_config(change.get("agents"), change.get("phases"))
+            errors = workflow.validate_agents(config)
+            self.assertTrue(any(fragment in e for e in errors), (fragment, errors))
+        config = workflow.load_config(self.root)
+        config["feature"]["stepPhases"]["review"]["delegate"] = False
+        config["feature"]["stepPhases"]["review"]["agent"] = {"model": "haiku"}
+        errors = workflow.validate_agents(config)
+        self.assertTrue(any("feature.stepPhases.review.agent" in e and "not delegated" in e for e in errors), errors)
+
+    def test_validate_agents_accepts_inherit_and_never_raises(self):
+        config = self.agents_config(phases={"implement": {"delegate": True,
+                                                          "agent": {"model": "inherit", "effort": "inherit"}}})
+        self.assertEqual([], workflow.validate_agents(config))
+        for broken in (None, [], 5, {"agents": 5}, {"agents": None}, {"agents": {"tiers": {"a": []}, "tier": []}},
+                       {"agents": {"tiers": {"a": {"escalateTo": []}}}}, {"phases": 5}, {"phases": {"x": 5}}):
+            self.assertIsInstance(workflow.validate_agents(broken), list)
+        self.assertTrue(workflow.validate_agents({"agents": 5}))
+
+    def test_go_refuses_on_invalid_agents(self):
+        self.set_config({"agents": {"tier": "nope"}})
+        workflow.cmd_init(self.root, "spec.md")
+        out = workflow.cmd_go(self.root)
+        self.assertIn("agents.tier", out)
+        self.assertIn("config.json", out)
+        self.assertNotEqual("active", self.state()["status"])
+
+    def test_effective_agent_merges_phase_key_and_tier_field_by_field(self):
+        config = self.agents_config({"tier": "light"}, {"implement": {"delegate": True,
+                                                                      "agent": {"model": "opus", "effort": "low"}}})
+        state = {"mode": "single", "phase": "implement"}
+        self.assertEqual({"model": "haiku", "effort": "high"}, workflow.effective_agent(config, state))
+        config["agents"]["tiers"]["light"]["phases"]["implement"] = {"effort": "inherit"}
+        self.assertEqual({"model": "opus", "effort": "low"}, workflow.effective_agent(config, state))
+        config["agents"]["tiers"]["light"]["phases"]["implement"] = {"model": "haiku"}
+        self.assertEqual({"model": "haiku", "effort": "low"}, workflow.effective_agent(config, state))
+
+    def test_effective_agent_phase_key_alone_and_state_tier_wins(self):
+        config = self.agents_config(phases={"implement": {"delegate": True, "agent": {"model": "opus"}}})
+        state = {"mode": "single", "phase": "implement"}
+        self.assertEqual({"model": "opus"}, workflow.effective_agent(config, state))
+        config["agents"]["tier"] = "light"
+        self.assertEqual("light", workflow.run_tier(config, state))
+        self.assertEqual("haiku", workflow.effective_agent(config, state)["model"])
+        state["tier"] = "heavy"
+        self.assertEqual("heavy", workflow.run_tier(config, state))
+        self.assertEqual({"model": "opus", "effort": "high"}, workflow.effective_agent(config, state))
+        state["tier"] = "unknown"
+        self.assertIsNone(workflow.run_tier(config, state))
+
+    def test_effective_agent_is_empty_when_not_applicable(self):
+        config = self.agents_config({"tier": "light"})
+        self.assertEqual({}, workflow.effective_agent(config, {"mode": "single", "phase": "implement"}))  # not delegated
+        config = self.agents_config({"tier": "light"}, {"implement": {"delegate": True}})
+        self.assertEqual({}, workflow.effective_agent(config, {"mode": "single", "phase": workflow.DONE}))
+        self.assertEqual({}, workflow.effective_agent(config, {"mode": "single", "phase": "nonexistent"}))
+        self.assertEqual({"model": "haiku", "effort": "high"},
+                         workflow.effective_agent(config, {"mode": "single", "phase": "plan"}, "implement"))
+        config["agents"]["tiers"]["light"]["escalateTo"] = "nope"
+        self.assertIsNone(workflow.run_tier(config, {"mode": "single", "phase": "implement"}))
+        self.assertEqual({}, workflow.effective_agent(config, {"mode": "single", "phase": "implement"}))
+        self.assertEqual({}, workflow.effective_agent({"agents": 5}, {"mode": "single", "phase": "implement"}))
+
+    def test_effective_agent_in_feature_mode_uses_the_step_graph(self):
+        config = self.agents_config({"tier": "standard"})
+        state = {"mode": "feature", "phase": "review", "stepId": "1"}
+        self.assertEqual({"model": "sonnet", "effort": "high"}, workflow.effective_agent(config, state))
+        planning = {"mode": "feature", "phase": "feature-plan"}
+        self.assertEqual({"model": "sonnet", "effort": "high"}, workflow.effective_agent(config, planning))
+
+    def test_unused_tier_entries_lists_missing_and_undelegated_phases(self):
+        config = self.agents_config()
+        self.assertEqual([], workflow.unused_tier_entries(config))
+        config["agents"]["tiers"]["light"]["phases"]["ghost"] = {"model": "haiku"}
+        config["feature"]["stepPhases"]["review"]["delegate"] = False
+        config["phases"]["review"]["delegate"] = False
+        self.assertEqual([("heavy", "review"), ("light", "ghost"), ("light", "review"), ("standard", "review")],
+                         workflow.unused_tier_entries(config))
+        self.assertEqual([], workflow.unused_tier_entries({"agents": 5}))
+
+    def test_local_config_picks_a_tier_and_null_removes_one(self):
+        self.write_local_config(json.dumps({"agents": {"tier": "light", "tiers": {"heavy": None}}}))
+        config = workflow.load_config(self.root)
+        self.assertEqual("light", config["agents"]["tier"])
+        self.assertNotIn("heavy", config["agents"]["tiers"])
+        self.assertIn("standard", config["agents"]["tiers"])
+        self.assertTrue(any("agents.tiers.standard.escalateTo" in e for e in workflow.validate_agents(config)))
+
+    def test_local_config_changes_one_phase_of_one_tier(self):
+        self.write_local_config(json.dumps({"agents": {"tiers": {"light": {"phases": {"implement": {"effort": "low"}}}}}}))
+        entry = workflow.load_config(self.root)["agents"]["tiers"]["light"]["phases"]["implement"]
+        self.assertEqual({"model": "haiku", "effort": "low"}, entry)
+
 
 def valid_steps():
     return {

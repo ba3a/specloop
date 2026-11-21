@@ -66,6 +66,38 @@
     "blockedCommands": ["git commit", "git checkout", "git switch", "git reset", "git rebase", "git merge",
                         "git stash", "git branch -D", "git push"]
   },
+  "agents": {
+    "tier": null,
+    "enforce": true,
+    "maxDenials": 2,
+    "escalateOnStall": true,
+    "escalateAfterRejects": 2,
+    "tiers": {
+      "light": {
+        "escalateTo": "standard",
+        "phases": {
+          "feature-plan": { "model": "sonnet", "effort": "medium" },
+          "implement": { "model": "haiku", "effort": "high" },
+          "review": { "model": "sonnet", "effort": "high" }
+        }
+      },
+      "standard": {
+        "escalateTo": "heavy",
+        "phases": {
+          "feature-plan": { "model": "sonnet", "effort": "high" },
+          "implement": { "model": "sonnet", "effort": "medium" },
+          "review": { "model": "sonnet", "effort": "high" }
+        }
+      },
+      "heavy": {
+        "phases": {
+          "feature-plan": { "model": "opus", "effort": "high" },
+          "implement": { "model": "opus", "effort": "high" },
+          "review": { "model": "opus", "effort": "xhigh" }
+        }
+      }
+    }
+  },
   "phases": {
     "plan": {
       "subagent": "specloop-planner",

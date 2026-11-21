@@ -162,6 +162,12 @@ def load_config(root):
     config = deep_merge(_read_json(_path(root, "defaults.json")), _read_json(_path(root, "config.json")))
     config = deep_merge(config, _read_local_config(root))
     # Phases explicitly set to null in config.json or config.local.json are removed.
+    agents = config.get("agents")
+    if isinstance(agents, dict) and isinstance(agents.get("tiers"), dict):
+        # A tier (or a tier's phase entry) set to null is removed.
+        agents["tiers"] = {k: dict(v, phases={p: e for p, e in v["phases"].items() if e})
+                           if isinstance(v, dict) and isinstance(v.get("phases"), dict) else v
+                           for k, v in agents["tiers"].items() if v is not None}
     config["phases"] = {k: v for k, v in config.get("phases", {}).items() if v}
     if not isinstance(config.get("feature"), dict):
         config["feature"] = {}
@@ -1655,11 +1661,148 @@ def _validate_config(config):
             if not (isinstance(value, str) and GATE_NAME.fullmatch(value)):
                 errors.append("%s.%s.subagent is %s; it must be an agent name matching "
                               "[A-Za-z0-9][A-Za-z0-9_-]*" % (where, name, json.dumps(value)))
+    errors.extend(validate_agents(config))
     feature = config.get("feature")
     if isinstance(feature, dict) and feature.get("branchMode", "create") not in BRANCH_MODES:
         errors.append("feature.branchMode is %s; it must be \"create\" or \"current\"" % json.dumps(
             feature["branchMode"]))
     return errors
+
+
+AGENT_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+AGENT_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\[\]-]*")
+AGENTS_KEYS = ("tier", "enforce", "maxDenials", "escalateOnStall", "escalateAfterRejects", "tiers")
+
+
+def _agent_settings_errors(where, entry):
+    """Errors of one {model, effort} object: a phase's `agent` key or a tier's phase entry."""
+    if not isinstance(entry, dict):
+        return ["%s must be an object with 'model' and 'effort'" % where]
+    errors = ["%s has an unknown key %r" % (where, key) for key in entry if key not in ("model", "effort")]
+    model = entry.get("model")
+    if "model" in entry and not (isinstance(model, str) and AGENT_MODEL.fullmatch(model)):
+        errors.append("%s.model is %s; it must match [A-Za-z0-9][A-Za-z0-9._\\[\\]-]* or be \"inherit\"" % (
+            where, json.dumps(model)))
+    effort = entry.get("effort")
+    if "effort" in entry and effort != "inherit" and effort not in AGENT_EFFORTS:
+        errors.append("%s.effort is %s; it must be one of %s or \"inherit\"" % (
+            where, json.dumps(effort), ", ".join(AGENT_EFFORTS)))
+    return errors
+
+
+def _agents_tier_errors(name, tier, tiers):
+    where = "agents.tiers.%s" % name
+    if not isinstance(tier, dict):
+        return ["%s must be an object" % where]
+    errors = ["%s has an unknown key %r" % (where, key) for key in tier if key not in ("escalateTo", "phases")]
+    target = tier.get("escalateTo")
+    if "escalateTo" in tier:
+        if not isinstance(target, str) or target not in tiers:
+            errors.append("%s.escalateTo is %s, which is not a tier" % (where, json.dumps(target)))
+        else:
+            seen = {name}
+            current: Any = target
+            while isinstance(current, str) and current in tiers:
+                if current in seen:
+                    errors.append("%s.escalateTo loops back to tier %s" % (where, json.dumps(current)))
+                    break
+                seen.add(current)
+                nxt = tiers[current]
+                current = nxt.get("escalateTo") if isinstance(nxt, dict) else None
+    phases = tier.get("phases", {})
+    if not isinstance(phases, dict):
+        errors.append("%s.phases must be an object" % where)
+    else:
+        for phase, entry in phases.items():
+            errors.extend(_agent_settings_errors("%s.phases.%s" % (where, phase), entry))
+    return errors
+
+
+def _agents_block_errors(agents):
+    if not isinstance(agents, dict):
+        return ["agents must be an object"]
+    errors = ["agents has an unknown key %r" % key for key in agents if key not in AGENTS_KEYS]
+    for key in ("enforce", "escalateOnStall"):
+        if key in agents and not isinstance(agents[key], bool):
+            errors.append("agents.%s must be true or false" % key)
+    for key in ("maxDenials", "escalateAfterRejects"):
+        if key in agents and not (_is_int(agents[key]) and agents[key] >= 0):
+            errors.append("agents.%s must be a non-negative integer" % key)
+    tiers = agents.get("tiers", {})
+    if not isinstance(tiers, dict):
+        errors.append("agents.tiers must be an object that maps tier names to tiers")
+        tiers = {}
+    for name, tier in tiers.items():
+        errors.extend(_agents_tier_errors(name, tier, tiers))
+    chosen = agents.get("tier")
+    if chosen is not None and (not isinstance(chosen, str) or chosen not in tiers):
+        errors.append("agents.tier is %s, which is not a tier" % json.dumps(chosen))
+    return errors
+
+
+def validate_agents(config):
+    """Validate the `agents` block and the phases' `agent` keys. Return a list of error strings (empty means
+    valid); never raises."""
+    try:
+        errors = _agents_block_errors(config["agents"]) if isinstance(config, dict) and "agents" in config else []
+        for where, graph in _phase_graphs(config) if isinstance(config, dict) else []:
+            for name, phase in graph.items():
+                if not isinstance(phase, dict) or "agent" not in phase:
+                    continue
+                spot = "%s.%s.agent" % (where, name)
+                errors.extend(_agent_settings_errors(spot, phase["agent"]))
+                if not phase.get("delegate"):
+                    errors.append("%s is set, but phase '%s' is not delegated; the main session's model cannot be "
+                                  "set" % (spot, name))
+        return errors
+    except Exception as e:  # validation must never break a hook or a command
+        return ["agents could not be validated: %s" % (str(e) or e.__class__.__name__)]
+
+
+def run_tier(config, state):
+    """Name of the tier the run uses: state.tier, else agents.tier. None when there is none, or when the agents
+    block is invalid or names no such tier."""
+    try:
+        agents = config.get("agents")
+        if not isinstance(agents, dict) or validate_agents(config):
+            return None
+        name = state.get("tier") or agents.get("tier")
+        return name if isinstance(name, str) and name in agents.get("tiers", {}) else None
+    except Exception:
+        return None
+
+
+def effective_agent(config, state, phase=None):
+    """The `model` and `effort` the phase requires of its subagent: its `agent` key, each field replaced by the
+    run tier's entry for the phase when that entry sets it. Fields that are unset or "inherit" are left out; {}
+    for a phase that is not delegated, for DONE and for an invalid agents block."""
+    try:
+        phase = phase or state.get("phase")
+        if not phase or phase == DONE or validate_agents(config):
+            return {}
+        entry = phase_graph(config, state).get(phase)
+        if not isinstance(entry, dict) or not entry.get("delegate"):
+            return {}
+        settings = dict(entry.get("agent") or {})
+        tier = run_tier(config, state)
+        if tier:
+            entry = (config["agents"]["tiers"][tier].get("phases") or {}).get(phase) or {}
+            settings.update({k: v for k, v in entry.items() if k in ("model", "effort") and v and v != "inherit"})
+        return {k: v for k, v in settings.items() if k in ("model", "effort") and v and v != "inherit"}
+    except Exception:
+        return {}
+
+
+def unused_tier_entries(config):
+    """(tier, phase) for each tier phase entry whose phase is in no graph, or in no graph as a delegated phase."""
+    try:
+        used = {name for _, graph in _phase_graphs(config) for name, phase in graph.items()
+                if isinstance(phase, dict) and phase.get("delegate")}
+        tiers = config["agents"]["tiers"]
+        return sorted((tier, phase) for tier, body in tiers.items() if isinstance(body, dict)
+                      and isinstance(body.get("phases"), dict) for phase in body["phases"] if phase not in used)
+    except Exception:
+        return []
 
 
 def config_errors_message(config, errors):

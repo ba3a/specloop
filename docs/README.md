@@ -22,6 +22,7 @@
 - [Several chats in one project](multiple-chats.md): who drives the workflow, what other chats see and how to take over.
 - [Updates](updates.md): update checks, safe points and the `/sl-update` command.
 - [Quality gates](quality-gates.md): named checks such as linters, tests and coverage that hold a phase until they pass.
+- [Model and effort per phase](agent-models.md): choose the model and effort of a delegated phase's subagent with tiers.
 
 ## Reference
 
