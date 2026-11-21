@@ -273,6 +273,27 @@ class EngineTest(unittest.TestCase):
         self.assertNotIn("tier", state)
         self.assertEqual(1, state["iter"])
 
+    def test_gate_history_entry_carries_agent_settings(self):
+        self.set_config({"agents": {"tier": "light"},
+                         "phases": {"implement": {"delegate": True, "agent": {"model": "haiku"},
+                                                  "check": {"type": "command", "command": "exit 1"}}}})
+        self.start()
+        self.write_run("plan.md", "plan")
+        workflow.handle_stop(self.root, {})  # plan -> implement
+        workflow.handle_stop(self.root, {})  # implement fails
+        entry = [h for h in self.state()["history"] if h.get("phase") == "implement"][-1]
+        self.assertEqual(("fail", "haiku", "high"), (entry["result"], entry["model"], entry["effort"]))
+
+    def test_gate_history_entry_has_no_settings_without_them(self):
+        for kwargs in ({"tier": None}, {"tier": "light"}):
+            with self.subTest(kwargs=kwargs):
+                workflow.cmd_reset(self.root)
+                self.escalation_project(**kwargs)
+                workflow.handle_stop(self.root, {})
+                entry = [h for h in self.state()["history"] if h.get("phase") == "implement"][-1]
+                self.assertNotIn("model", entry)
+                self.assertNotIn("effort", entry)
+
     # --- escalation after rejections -------------------------------------------------
 
     def reject_once(self):

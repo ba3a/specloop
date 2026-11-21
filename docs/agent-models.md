@@ -95,6 +95,10 @@ Calls from inside a subagent (hook input with `agent_id`) are never checked. `ag
 
 Each denial is counted per attempt in `agentDenials` in `state.json`. When the count in an attempt reaches `agents.maxDenials`, the next call is allowed, `state.agentSettings` records the attempt and the reason, and the history gets an entry with `agentSettings: "not applied"`. Later calls in that attempt are allowed without more denials. The phase's Stop message says that the settings were not applied and that the Claude Code version may lack the parameter. Enforcement starts again with the next attempt. Enforcement under `claude --agent specloop-orchestrator` is unverified; see [The orchestrator agent route](delegation.md#the-orchestrator-agent-route).
 
+## History
+
+Each gate entry in `state.history` (`phase`, `result`, `iter`) in a delegated phase with settings also has `model` and `effort`, only those set. They are the settings in force when the gate ran, before any escalation. Entries of other phases, and of runs with no settings, have neither field.
+
 ## Picking a tier
 
 For a project, set the tier in `.claude/specloop/config.json`:

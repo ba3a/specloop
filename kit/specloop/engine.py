@@ -3599,7 +3599,7 @@ def apply_gate(root, config, state, outcome, hook_input):
         return pause_for_broken_gate(config, state, session, outcome)
     graph = phase_graph(config, state)
     state["iter"] = state.get("iter", 0) + 1
-    add_history(state, session, phase=phase, result=result, iter=state["iter"])
+    add_history(state, session, phase=phase, result=result, iter=state["iter"], **effective_agent(config, state, phase))
     if result in ("pass", "reject") and verdict_check(config, state):
         seal_attempt(root, config, state)
 

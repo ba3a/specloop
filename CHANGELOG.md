@@ -6,6 +6,7 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- Gate history entries in a delegated phase with agent settings carry `model` and `effort` (only those set). See [History](docs/agent-models.md#history).
 - Agent settings in `/sl-status`: the run tier, the escalation origin and reason, the effective model and effort of each delegated phase, unused tier entries and the not-applied note. Output is unchanged when no tier and no `agent` key is in use. See [Status](docs/agent-models.md#status).
 - Escalation on stall: with `agents.escalateOnStall` (default `true`), a run on a tier with `escalateTo` that reaches `maxIterations` moves to that tier instead of stalling. It resets the iteration counter, starts a new attempt, keeps the working tree, restarts at the stalled phase (`feature.stepInitialPhase` in a step), records an `escalated` history entry and names both tiers in the Stop message. A broken gate never escalates. See [Escalation on stall](docs/agent-models.md#escalation-on-stall).
 - Escalation after rejections: with `agents.escalateAfterRejects` above 0, the N-th review rejection of a step (single mode: of the run) on a tier with `escalateTo` moves the run to that tier instead of returning to the previous phase. It counts rejections per step in `rejectCounts`, resets the count, and restarts at `feature.stepInitialPhase` (single mode: the `onReject` phase). See [Escalation after rejections](docs/agent-models.md#escalation-after-rejections).
