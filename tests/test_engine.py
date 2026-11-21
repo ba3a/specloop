@@ -273,6 +273,78 @@ class EngineTest(unittest.TestCase):
         self.assertNotIn("tier", state)
         self.assertEqual(1, state["iter"])
 
+    # --- escalation after rejections -------------------------------------------------
+
+    def reject_once(self):
+        """Run the review phase with a rejecting verdict; return the Stop output."""
+        self.write_attempt("review.md", "Fix it.\nVERDICT: CHANGES_REQUESTED")
+        return workflow.handle_stop(self.root, {})
+
+    def reject_project(self, tier="light", rejects=2, agents=None):
+        self.set_config({"agents": dict({"tier": tier, "escalateAfterRejects": rejects}, **(agents or {})),
+                         "phases": {"implement": {"check": {"type": "command", "command": "exit 0"}}}})
+        self.start()
+        self.write_run("plan.md", "plan")
+        workflow.handle_stop(self.root, {})  # plan -> implement
+        workflow.handle_stop(self.root, {})  # implement -> review
+
+    def test_second_rejection_escalates_and_restarts_at_on_reject_phase(self):
+        self.reject_project()
+        out = self.reject_once()
+        self.assertNotIn("Escalated", out["reason"])
+        self.assertEqual((None, 1), (self.state().get("tier"), self.state()["rejectCounts"]["single"]))
+        workflow.handle_stop(self.root, {})  # implement -> review
+        attempt = self.state()["attempt"]
+        out = self.reject_once()
+        first = out["reason"].splitlines()[0]
+        self.assertIn("tier light", first)
+        self.assertIn("tier standard", first)
+        self.assertIn("2 rejections", first)
+        state = self.state()
+        self.assertEqual(("active", "standard", "implement", 0), (
+            state["status"], state["tier"], state["phase"], state["iter"]))
+        self.assertEqual(0, state["rejectCounts"]["single"])
+        self.assertGreater(state["attempt"], attempt)
+        entry = state["history"][-1]
+        self.assertEqual(("escalated", "light", "standard", "2 rejections"), (
+            entry["result"], entry["from"], entry["to"], entry["reason"]))
+
+    def test_rejections_do_not_escalate_without_a_target_or_when_off(self):
+        for kwargs in ({"tier": None}, {"tier": "heavy"}, {"rejects": 0}):
+            with self.subTest(kwargs=kwargs):
+                workflow.cmd_reset(self.root)
+                self.reject_project(**kwargs)
+                for _ in range(3):
+                    out = self.reject_once()
+                    self.assertNotIn("Escalated", out["reason"])
+                    workflow.handle_stop(self.root, {})
+                self.assertNotIn("tier", self.state())
+                self.assertNotIn("escalated", [h.get("result") for h in self.state()["history"]])
+
+    def test_rejection_escalation_ignores_escalate_on_stall(self):
+        self.reject_project(agents={"escalateOnStall": False})
+        self.reject_once()
+        workflow.handle_stop(self.root, {})  # implement -> review
+        out = self.reject_once()
+        self.assertIn("tier standard", out["reason"].splitlines()[0])
+        self.assertEqual("standard", self.state()["tier"])
+
+    def test_changed_gate_mark_drops_rejection_escalation(self):
+        self.reject_project(rejects=1)
+        original = workflow.evaluate_gate
+
+        def evaluate_then_change(root, config, state):
+            outcome = original(root, config, state)
+            workflow.update_state(root, lambda current: current.update(attempt=current.get("attempt", 0) + 1))
+            return outcome
+
+        self.write_attempt("review.md", "Fix it.\nVERDICT: CHANGES_REQUESTED")
+        with mock.patch.object(workflow, "evaluate_gate", evaluate_then_change):
+            self.assertIsNone(workflow.handle_stop(self.root, {}))
+        state = self.state()
+        self.assertNotIn("tier", state)
+        self.assertNotIn("rejectCounts", state)
+
     def test_stalls_after_max_iterations_and_go_resumes(self):
         self.set_test_command("exit 0", max_iterations=2)
         self.start()
@@ -2296,6 +2368,35 @@ class FeatureModeTest(unittest.TestCase):
         out = workflow.handle_stop(self.root, {})  # no verdict, the limit is reached
         self.assertIn("tier standard", out["reason"].splitlines()[0])
         self.assertEqual(("implement", 0), (self.state()["phase"], self.state()["iter"]))
+
+    def test_rejections_count_per_step_and_escalate_to_step_initial_phase(self):
+        self.set_config({"agents": {"tier": "light", "escalateAfterRejects": 2},
+                         "phases": {"implement": {"check": {"type": "command", "command": "exit 0"}}}})
+        self.start()
+        self.pass_planning(self.two_steps())
+        workflow.cmd_go(self.root)
+
+        def reject():
+            self.write_attempt("review.md", "Fix it.\nVERDICT: CHANGES_REQUESTED")
+            return workflow.handle_stop(self.root, {})
+
+        self.write("a.py", "a = 1\n")
+        workflow.handle_stop(self.root, {})  # implement -> review
+        self.assertNotIn("Escalated", reject()["reason"])
+        self.assertEqual({"1": 1}, self.state()["rejectCounts"])
+        # a rejection on another step does not add to step 1's count
+        def other_step(state):
+            state["stepId"] = 2
+        workflow.update_state(self.root, other_step)
+        workflow.handle_stop(self.root, {})
+        self.assertNotIn("Escalated", reject()["reason"])
+        self.assertEqual({"1": 1, "2": 1}, self.state()["rejectCounts"])
+        workflow.update_state(self.root, lambda state: state.update(stepId=1))
+        workflow.handle_stop(self.root, {})
+        out = reject()
+        self.assertIn("tier standard", out["reason"].splitlines()[0])
+        state = self.state()
+        self.assertEqual(("standard", "implement", 0), (state["tier"], state["phase"], state["rejectCounts"]["1"]))
 
     def test_replan_request_stalls_by_default(self):
         self.approve(implement_command="echo tests-$((40+2)); exit 1")

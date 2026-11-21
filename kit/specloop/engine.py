@@ -3643,7 +3643,11 @@ def apply_gate(root, config, state, outcome, hook_input):
     failure_file = _rel("run", FAILURE_FILE)
     if result == "reject":
         archive_review(root, config, state)
-        enter_phase(root, config, state, graph[phase]["check"].get("onReject", "implement"))
+        on_reject = graph[phase]["check"].get("onReject", "implement")
+        escalated = escalate_after_rejects(root, config, state, session, phase, on_reject)
+        if escalated:
+            return escalated
+        enter_phase(root, config, state, on_reject)
         state["lastFailure"] = "review rejected"
         if is_delegated(config, state):
             reason = "Review requested changes. Back to phase '%s'. Full review: %s\n\n%s" % (
@@ -3676,13 +3680,15 @@ def pause_for_broken_gate(config, state, session, outcome):
             outcome["details"], phase, cmd_name(config, "go"), cmd_name(config, "advance")))}
 
 
-def escalate(root, config, state, session, reason):
+def escalate(root, config, state, session, reason, after=None, restart=None, stall=True):
     """Move a stalled run to the escalateTo tier of its run tier. Return the Stop result, or None when the run
-    does not escalate (escalateOnStall off, no tier, a tier with no escalateTo). Keeps the working tree."""
+    does not escalate (`stall` and escalateOnStall off, no tier, a tier with no escalateTo). Keeps the working tree.
+    `after` words the Stop message (default: the iterations in the phase); `restart` is the phase to enter
+    (default: the step's initial phase in a step, else the current phase)."""
     try:
         agents = config.get("agents")
         tier = run_tier(config, state)
-        if not tier or not agents.get("escalateOnStall", True):
+        if not tier or (stall and not agents.get("escalateOnStall", True)):
             return None
         target = agents["tiers"][tier].get("escalateTo")
         if not target:
@@ -3694,16 +3700,37 @@ def escalate(root, config, state, session, reason):
     state["tier"] = target
     state["iter"] = 0
     state["lastFailure"] = None
-    if in_step(state) and not in_replan(config, state):
-        restart = config["feature"].get("stepInitialPhase", "implement")
-    else:
-        restart = phase
+    if restart is None:
+        restart = (config["feature"].get("stepInitialPhase", "implement")
+                   if in_step(state) and not in_replan(config, state) else phase)
     new_attempt(root, config, state)
     enter_phase(root, config, state, restart)
     add_history(state, session, phase=phase, result="escalated", **{"from": tier, "to": target, "reason": reason})
     return {"decision": "block", "reason": (
-        "Escalated from tier %s to tier %s after %d iterations in phase '%s'. The model cost changes.\n\n%s" % (
-            tier, target, iterations, phase, phase_prompt(root, config, state)))}
+        "Escalated from tier %s to tier %s %s. The model cost changes.\n\n%s" % (
+            tier, target, after or "after %d iterations in phase '%s'" % (iterations, phase),
+            phase_prompt(root, config, state)))}
+
+
+def escalate_after_rejects(root, config, state, session, phase, on_reject):
+    """Count a rejection for the step (single mode: the run). At agents.escalateAfterRejects rejections move the
+    run to the next tier and restart the step. Return the Stop result, or None below the threshold or when the
+    run cannot escalate."""
+    key = str(state["stepId"]) if in_step(state) else "single"
+    counts = state.get("rejectCounts")
+    if not isinstance(counts, dict):
+        counts = state["rejectCounts"] = {}
+    counts[key] = counts.get(key, 0) + 1
+    limit = (config.get("agents") or {}).get("escalateAfterRejects", 0)
+    if not limit or counts[key] < limit:
+        return None
+    count = counts[key]
+    restart = None if in_step(state) and not in_replan(config, state) else on_reject
+    escalated = escalate(root, config, state, session, "%d rejections" % count,
+                         after="after %d rejections in phase '%s'" % (count, phase), restart=restart, stall=False)
+    if escalated:
+        counts[key] = 0
+    return escalated
 
 
 def block_or_stall(root, config, state, phase, reason, session=None):

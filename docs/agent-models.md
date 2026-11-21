@@ -31,7 +31,7 @@ Either key may be `"inherit"` or left out. That sets no requirement. An `agent` 
 | `agents.enforce` | `true` | Deny a main-session Agent call that does not carry the phase's settings (see [Enforcement](#enforcement)). |
 | `agents.maxDenials` | `2` | Denials per attempt before the check gives up and allows the call. |
 | `agents.escalateOnStall` | `true` | Move to the tier's `escalateTo` instead of stalling on `maxIterations` (see [Escalation on stall](#escalation-on-stall)). |
-| `agents.escalateAfterRejects` | `2` | Reserved for escalation: rejections that move the run to the next tier. `0` turns it off. |
+| `agents.escalateAfterRejects` | `2` | Rejections of a step that move the run to the next tier (see [Escalation after rejections](#escalation-after-rejections)). `0` turns it off. |
 | `agents.tiers` | `light`, `standard`, `heavy` | Named tiers. A tier has `escalateTo` (another tier) and `phases`, which maps a phase name to `{model, effort}`. |
 
 The **run's tier** is `state.tier` when set, else `agents.tier`. The **effective settings** of a phase are its `agent` key, with each field replaced by the run tier's entry for that phase name when the entry sets it. A tier entry matches by phase name in the active graph, so `implement` applies to the single-mode phase and to the step phase alike. An entry for a phase that does not exist or is not delegated is ignored.
@@ -58,6 +58,16 @@ When a run reaches `maxIterations`, the engine stalls it. With `agents.escalateO
 - The Stop message starts with a line that names both tiers, for example: `Escalated from tier light to tier standard after 15 iterations in phase 'implement'. The model cost changes.` The new phase prompt follows.
 
 The new tier lasts for the rest of the run. A failing `block` [quality gate](quality-gates.md) uses an iteration like any failed check, so it can lead to escalation. A broken gate pauses the run and never escalates. A run with no tier, with `escalateOnStall: false`, or on a tier without `escalateTo` (such as `heavy`) stalls as before.
+
+## Escalation after rejections
+
+A run can also escalate when reviews keep asking for changes. The engine counts the rejections of each step in `state.rejectCounts` (key: the step id, or `single` in single mode). When the count reaches `agents.escalateAfterRejects` on a tier that has an `escalateTo`, the run escalates instead of going back after the rejection:
+
+- The review is archived as usual, the counter of that step resets to 0, and the tier, the iteration counter, the attempt and the history change as in [Escalation on stall](#escalation-on-stall) (the `reason` is `N rejections`).
+- A feature-mode step restarts at `feature.stepInitialPhase`. Single mode restarts at the `onReject` phase.
+- The Stop message names both tiers, for example: `Escalated from tier light to tier standard after 2 rejections in phase 'review'. The model cost changes.`
+
+Below the threshold a rejection works as before. A rejection of another step does not add to the count. `escalateAfterRejects: 0`, a run with no tier, or a tier without `escalateTo` leaves rejections as before. `escalateOnStall` does not affect rejections.
 
 ## Where the settings show
 
