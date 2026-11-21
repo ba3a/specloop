@@ -11,6 +11,17 @@ To remove the choice, start the session with `claude --agent specloop-orchestrat
 - *How to notice:* in a delegated phase, the main session reads source files, edits files or runs the tests itself instead of starting one subagent.
 - *How to recover:* run `/sl-pause`, then `/clear`, then `/sl-go`. `/sl-go` re-sends the orchestrator instructions with the phase brief to a clean context.
 
+## Agent model and effort checks are unverified
+
+[Agent model and effort](agent-models.md) depends on four Claude Code behaviors. A check with the `claude` CLI (2.1.325) in a sandbox project could not run: the CLI session was not logged in ("OAuth session expired"). All four are therefore unverified, and the code follows the documented names.
+
+- *(a) Input names:* PreToolUse should receive the Agent tool's `model` and `effort` in `tool_input` under those names. Unverified; `handle_pretool` reads `tool_input["model"]` and `tool_input["effort"]`.
+- *(b) Denial reason:* a denied Agent call should reach Claude with its reason. Unverified. If it does not, Claude cannot learn the required settings, and `agents.maxDenials` ends the enforcement.
+- *(c) Override of `inherit`:* a `model` argument should override `model: inherit` of the agent named by `subagent_type`. Unverified. If it does not, the model in the agent file wins.
+- *(d) Orchestrator route:* under `claude --agent specloop-orchestrator` the main thread's Agent calls should carry no `agent_id`. Unverified; see [The orchestrator agent route](delegation.md#the-orchestrator-agent-route).
+
+specloop cannot set the model of the main session. Only the subagents it starts get `model` and `effort`; the main session keeps the model the person chose.
+
 ## `feature.enforceDelegation` can block, not force
 
 This option is for sessions not started with `--agent specloop-orchestrator` (see [The orchestrator agent route](delegation.md#the-orchestrator-agent-route)). Claude Code adds `agent_id` (and `agent_type`) to hook input when a tool call comes from inside a subagent, and leaves them out for the main conversation ([hooks reference](https://code.claude.com/docs/en/hooks), "Common input fields"). With `enforceDelegation: true`, PreToolUse uses that to deny the main session's `Edit`, `Write`, `MultiEdit` and `NotebookEdit` calls outside `.claude/specloop/run/` in any delegated phase, and tells it to start a subagent. Subagent calls are never affected. Limits:
