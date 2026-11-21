@@ -48,6 +48,12 @@ An invalid `agents` block or `agent` key makes `/sl-go` refuse to start and prin
 
 Review never runs below `sonnet`. A cheap implementer, a strong reviewer and the [quality gates](quality-gates.md) are where the savings are safe.
 
+## Where the settings show
+
+The orchestrator preamble (`phases/delegate.md`) has an `{agent_settings}` placeholder. It becomes one sentence, for example ``Pass `model: "haiku"` and `effort: "high"` to the Agent tool.``, with only the fields that are set, and nothing when none is. An override of `delegate.md` without the placeholder keeps working.
+
+The context header shows the same settings and the run tier after the phase name: `phase=implement (haiku, effort high, tier light)`. It shows `(tier light)` when the tier sets nothing for the phase, and it is unchanged when no setting and no tier applies.
+
 ## Picking a tier
 
 For a project, set the tier in `.claude/specloop/config.json`:

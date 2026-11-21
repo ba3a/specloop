@@ -597,9 +597,10 @@ class EngineTest(unittest.TestCase):
             state["status"] = "active"
             out = workflow.cmd_go(self.root)
             cfg = workflow.load_config(self.root)
-            self.assertEqual(workflow.header(state) + "\n\n" + workflow.phase_instructions(self.root, cfg, state), out)
+            self.assertEqual(workflow.header(state, cfg) + "\n\n" + workflow.phase_instructions(self.root, cfg, state),
+                             out)
             self.assertEqual(
-                workflow.header(state) + "\n\n" + workflow.phase_instructions(self.root, cfg, state),
+                workflow.header(state, cfg) + "\n\n" + workflow.phase_instructions(self.root, cfg, state),
                 workflow.handle_context(self.root, "SessionStart")["hookSpecificOutput"]["additionalContext"])
 
             self.write_run("plan.md", "plan")
@@ -948,6 +949,48 @@ class EngineTest(unittest.TestCase):
         self.assertEqual({"model": "sonnet", "effort": "high"}, workflow.effective_agent(config, state))
         planning = {"mode": "feature", "phase": "feature-plan"}
         self.assertEqual({"model": "sonnet", "effort": "high"}, workflow.effective_agent(config, planning))
+
+    def delegated_implement_prompt(self, tier=None):
+        self.set_config({"phases": {"implement": {"delegate": True}}, "agents": {"tier": tier}})
+        workflow.cmd_init(self.root, "spec.md")
+        state = self.state()
+        state["phase"] = "implement"
+        config = workflow.load_config(self.root)
+        return config, state, workflow.phase_prompt(self.root, config, state)
+
+    def test_preamble_names_agent_settings_of_the_tier(self):
+        config, state, out = self.delegated_implement_prompt("light")
+        self.assertIn("`subagent_type` `specloop-implementer`. Pass `model: \"haiku\"` and `effort: \"high\"` to the "
+                      "Agent tool. Pass it the phase brief", out)
+        self.assertNotIn("{agent_settings}", out)
+
+    def test_preamble_without_settings_is_unchanged(self):
+        config, state, out = self.delegated_implement_prompt()
+        self.assertIn("`subagent_type` `specloop-implementer`. Pass it the phase brief", out)
+        self.assertNotIn("{agent_settings}", out)
+        self.assertNotIn("  ", out.split("--- BEGIN PHASE BRIEF ---")[0])
+
+    def test_delegate_override_without_agent_settings_placeholder_renders(self):
+        self.write_override("delegate", "CUSTOM {subagent}\n{brief}")
+        config, state, out = self.delegated_implement_prompt("light")
+        self.assertTrue(out.startswith("CUSTOM specloop-implementer\n"))
+
+    def test_delegate_override_placeholder_on_its_own_line_leaves_no_gap(self):
+        self.write_override("delegate", "A\n\n{agent_settings}\n\nB\n{brief}")
+        config, state, out = self.delegated_implement_prompt()
+        self.assertTrue(out.startswith("A\n\nB\n"), out[:20])
+
+    def test_header_shows_agent_settings_and_tier(self):
+        config = self.agents_config({"tier": "light"}, {"implement": {"delegate": True}})
+        state = {"mode": "single", "phase": "implement", "iter": 1, "spec": "s.md"}
+        self.assertEqual("[specloop] phase=implement (haiku, effort high, tier light), iteration 1, spec=s.md",
+                         workflow.header(state, config))
+        config["agents"]["tiers"]["light"]["phases"]["implement"] = {"effort": "inherit"}
+        self.assertIn("phase=implement (tier light),", workflow.header(state, config))
+        config["agents"]["tier"] = None
+        self.assertEqual("[specloop] phase=implement, iteration 1, spec=s.md", workflow.header(state, config))
+        config["phases"]["implement"]["agent"] = {"effort": "low"}
+        self.assertIn("phase=implement (effort low),", workflow.header(state, config))
 
     def test_unused_tier_entries_lists_missing_and_undelegated_phases(self):
         config = self.agents_config()
@@ -1993,7 +2036,7 @@ class FeatureModeTest(unittest.TestCase):
         workflow.cmd_reset(self.root)
         workflow.cmd_init(self.root, "spec.md", mode="feature")
         self.assertEqual("[specloop] feature planning, phase=feature-plan, iteration 0, branch=-",
-                         workflow.header(self.state()))
+                         workflow.header(self.state(), workflow.load_config(self.root)))
 
     def test_feature_status_output(self):
         workflow.cmd_init(self.root, "spec.md", mode="feature")

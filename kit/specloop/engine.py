@@ -966,7 +966,11 @@ def phase_prompt(root, config, state):
     if not path:
         return brief
     text = render_phase(_read_text(path), config, state).replace("{subagent}", phase_subagent(config, state))
-    return text.replace("{brief}", brief)
+    sentence = agent_settings_sentence(config, state)
+    if not sentence:  # no gap is left: a placeholder alone on its line goes with the line, else with its space
+        text = re.sub(r"^\{agent_settings\}[ \t]*\r?\n(?:[ \t]*\r?\n)?", "", text, flags=re.MULTILINE)
+        text = re.sub(r"[ \t]*\{agent_settings\}", "", text)
+    return text.replace("{agent_settings}", sentence).replace("{brief}", brief)
 
 
 def failure_path(root):
@@ -984,15 +988,33 @@ def clear_failure(root):
         os.remove(failure_path(root))
 
 
-def header(state):
+def agent_label(config, state):
+    """The phase's subagent settings and the run tier for the header, such as " (haiku, effort high, tier light)";
+    "" when neither applies."""
+    settings = effective_agent(config, state)
+    parts = ([settings["model"]] if "model" in settings else []) + (
+        ["effort " + settings["effort"]] if "effort" in settings else [])
+    tier = run_tier(config, state)
+    return " (%s)" % ", ".join(parts + (["tier " + tier] if tier else [])) if parts or tier else ""
+
+
+def agent_settings_sentence(config, state):
+    """One sentence naming the Agent tool arguments the phase's subagent needs; "" when there are none."""
+    settings = effective_agent(config, state)
+    args = ["`%s: \"%s\"`" % (k, settings[k]) for k in ("model", "effort") if k in settings]
+    return "Pass %s to the Agent tool." % " and ".join(args) if args else ""
+
+
+def header(state, config):
+    label = agent_label(config, state)
     if not is_feature(state):
-        return "[specloop] phase=%s, iteration %d, spec=%s" % (
-            state["phase"], state.get("iter", 0), state.get("spec", "?"))
+        return "[specloop] phase=%s%s, iteration %d, spec=%s" % (
+            state["phase"], label, state.get("iter", 0), state.get("spec", "?"))
     index, step = current_step(state) if in_step(state) else (None, None)
     where = ('feature step %d/%d "%s"' % (index + 1, len(state["approvedSteps"]["steps"]), step["title"])
              if index is not None and step is not None else "feature planning")
-    return "[specloop] %s, phase=%s, iteration %d, branch=%s" % (
-        where, state["phase"], state.get("iter", 0), state.get("branch") or "-")
+    return "[specloop] %s, phase=%s%s, iteration %d, branch=%s" % (
+        where, state["phase"], label, state.get("iter", 0), state.get("branch") or "-")
 
 
 def relative_to_project(root, path):
@@ -3824,7 +3846,7 @@ def workflow_context(root, event, state, hook_input):
                 state.get("branch") or state.get("spec", "?"), cmd_name(config, "go"))
             return {"systemMessage": notice,
                     "hookSpecificOutput": {"hookEventName": event, "additionalContext": notice}}
-        text = header(state)
+        text = header(state, config)
         if is_delegated(config, state):
             text += ("\n[specloop] Phase '%s' is delegated: start one subagent (subagent_type %s) with the phase brief, "
                      "relay a short summary, and finish your turn; do not do the phase's work yourself. If the "
@@ -3954,7 +3976,7 @@ def resume(root, config, state, plan, replan):
         new_attempt(root, config, state)
     # A workflow paused across the upgrade to attempts has no directory yet.
     os.makedirs(attempt_path(root, state), exist_ok=True)
-    out = header(state) + "\n\n" + phase_prompt(root, config, state)
+    out = header(state, config) + "\n\n" + phase_prompt(root, config, state)
     if takeover:
         return ("[specloop] This chat now drives the workflow. Stop any subagent still running in the previous "
                 "chat.\n" + out)
