@@ -55,6 +55,7 @@ from typing import Any
 
 BASE_DIR = os.path.join(".claude", "specloop")
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+AGENT_TOOLS = {"Agent", "Task"}  # "Task" is the name older Claude Code versions use
 DONE = "done"
 CHECKLIST_ITEM = re.compile(r"^\s*- \[[ x]\]", re.IGNORECASE | re.MULTILINE)
 STEP_STATUSES = ("pending", "active", "done", "empty")
@@ -3720,6 +3721,38 @@ def deny(reason):
         "permissionDecisionReason": "[specloop] " + reason}}
 
 
+def count_agent_denial(root):
+    """Count one denied Agent call for the current attempt; a different attempt starts again at 1."""
+    def apply(state):
+        key = attempt_key(state)
+        previous = state.get("agentDenials")
+        count = previous.get("count", 0) if isinstance(previous, dict) and previous.get("attempt") == key else 0
+        state["agentDenials"] = {"attempt": key, "count": int(count) + 1}
+    update_state(root, apply)
+
+
+def check_agent_call(root, config, state, tool_input):
+    """Deny reason for a main-session Agent call that does not carry the phase's required model and effort."""
+    required = effective_agent(config, state)
+    if not required:
+        return None
+    if not isinstance(tool_input, dict):
+        tool_input = {}
+    model, effort = tool_input.get("model"), tool_input.get("effort")
+    ok = True
+    if "model" in required:
+        ok = isinstance(model, str) and model.lower() == required["model"].lower()
+    if ok and "effort" in required:
+        ok = isinstance(effort, str) and effort == required["effort"]
+    if ok:
+        return None
+    count_agent_denial(root)
+    args = ["subagent_type %s" % phase_subagent(config, state)]
+    args.extend("%s %s" % (key, required[key]) for key in ("model", "effort") if key in required)
+    return "phase '%s' needs fixed agent settings: call the Agent tool again with %s." % (
+        state["phase"], ", ".join(args[:-1]) + " and " + args[-1] if len(args) > 1 else args[0])
+
+
 def handle_pretool(root, hook_input):
     state = load_state(root)
     if not state or state.get("status") != "active":
@@ -3729,6 +3762,14 @@ def handle_pretool(root, hook_input):
     tool_input = hook_input.get("tool_input") or {}
     phase = state["phase"]
     owner = is_owner(state, hook_input)
+
+    if tool in AGENT_TOOLS:
+        agents = config.get("agents")
+        if (owner and not hook_input.get("agent_id") and isinstance(agents, dict)
+                and agents.get("enforce") is True and is_delegated(config, state)):
+            reason = check_agent_call(root, config, state, tool_input)
+            return deny(reason) if reason else None
+        return None
 
     if tool in EDIT_TOOLS:
         rel = relative_to_project(root, tool_input.get("file_path") or tool_input.get("notebook_path"))

@@ -40,7 +40,7 @@ def hook_entries(stop_timeout):
     return {
         "SessionStart": [{"hooks": [command("context SessionStart")]}],
         "UserPromptSubmit": [{"hooks": [command("context UserPromptSubmit")]}],
-        "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [command("pretool")]}],
+        "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|Agent|Task", "hooks": [command("pretool")]}],
         "Stop": [{"hooks": [command("stop", stop_timeout)]}],
     }
 

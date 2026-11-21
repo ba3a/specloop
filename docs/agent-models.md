@@ -28,7 +28,7 @@ Either key may be `"inherit"` or left out. That sets no requirement. An `agent` 
 | Key | Default | Meaning |
 |---|---|---|
 | `agents.tier` | `null` | Name of the tier the run uses. `null` means no tier. |
-| `agents.enforce` | `true` | Reserved for enforcement of the settings. |
+| `agents.enforce` | `true` | Deny a main-session Agent call that does not carry the phase's settings (see [Enforcement](#enforcement)). |
 | `agents.maxDenials` | `2` | Reserved for enforcement: denials per attempt before the check gives up. |
 | `agents.escalateOnStall` | `true` | Reserved for escalation: move to the tier's `escalateTo` instead of stalling on `maxIterations`. |
 | `agents.escalateAfterRejects` | `2` | Reserved for escalation: rejections that move the run to the next tier. `0` turns it off. |
@@ -53,6 +53,14 @@ Review never runs below `sonnet`. A cheap implementer, a strong reviewer and the
 The orchestrator preamble (`phases/delegate.md`) has an `{agent_settings}` placeholder. It becomes one sentence, for example ``Pass `model: "haiku"` and `effort: "high"` to the Agent tool.``, with only the fields that are set, and nothing when none is. An override of `delegate.md` without the placeholder keeps working.
 
 The context header shows the same settings and the run tier after the phase name: `phase=implement (haiku, effort high, tier light)`. It shows `(tier light)` when the tier sets nothing for the phase, and it is unchanged when no setting and no tier applies.
+
+## Enforcement
+
+With `agents.enforce: true`, PreToolUse checks every `Agent` call (and `Task`, the name older Claude Code versions use) that the owner's main session makes while the run is `active` in a delegated phase with settings. A call whose `model` differs from the required one (names compare case-insensitively), whose `effort` differs, or that leaves a required one out is denied. The reason names the `subagent_type`, `model` and `effort` to pass, so Claude can retry.
+
+Calls from inside a subagent (hook input with `agent_id`) are never checked. `agents.enforce: false` keeps the instruction in the preamble and drops the check. An invalid `agents` block requires nothing and never fails the hook.
+
+Each denial is counted per attempt in `agentDenials` in `state.json`. Giving up after `agents.maxDenials` denials is not implemented yet. Enforcement under `claude --agent specloop-orchestrator` is unverified; see [The orchestrator agent route](delegation.md#the-orchestrator-agent-route).
 
 ## Picking a tier
 

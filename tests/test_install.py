@@ -61,6 +61,17 @@ class InstallTest(unittest.TestCase):
         config = self.read_json(".claude", "specloop", "config.json")
         self.assertEqual("make test", config["phases"]["implement"]["check"]["command"])
 
+    def test_pretool_matcher_covers_agent_calls_and_update_refreshes_it(self):
+        install.install(self.root, test_command="make test")
+        settings = self.read_json(".claude", "settings.json")
+        settings["hooks"]["PreToolUse"][0]["matcher"] = "Edit|Bash"
+        self.write(".claude/settings.json", json.dumps(settings))
+        install.install(self.root)
+        groups = self.specloop_groups(self.read_json(".claude", "settings.json"), "PreToolUse")
+        self.assertEqual(1, len(groups))
+        self.assertEqual({"Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "Agent", "Task"},
+                         set(groups[0]["matcher"].split("|")))
+
     def stop_timeout(self, scope="project"):
         name = "settings.json" if scope == "project" else "settings.local.json"
         return self.read_json(".claude", name)["hooks"]["Stop"][0]["hooks"][0]["timeout"]

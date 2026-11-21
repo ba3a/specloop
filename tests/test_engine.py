@@ -1002,6 +1002,63 @@ class EngineTest(unittest.TestCase):
                          workflow.unused_tier_entries(config))
         self.assertEqual([], workflow.unused_tier_entries({"agents": 5}))
 
+    def agent_call(self, tool="Agent", agent_id=None, **tool_input):
+        hook_input = {"tool_name": tool, "tool_input": tool_input}
+        if agent_id:
+            hook_input["agent_id"] = agent_id
+        out = workflow.handle_pretool(self.root, hook_input)
+        return out["hookSpecificOutput"]["permissionDecisionReason"] if out else None
+
+    def test_agent_call_with_wrong_or_missing_settings_is_denied(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku", "effort": "high"}}}})
+        self.start()
+        for tool in ("Agent", "Task"):
+            for args in ({}, {"model": "opus", "effort": "high"}, {"model": "haiku"}, {"model": "haiku", "effort": "low"}):
+                reason = self.agent_call(tool, **args)
+                self.assertIsNotNone(reason, (tool, args))
+                for needle in ("subagent_type", "model haiku", "effort high"):
+                    self.assertIn(needle, reason)
+            self.assertIsNone(self.agent_call(tool, model="HAIKU", effort="high"))
+
+    def test_agent_call_enforcement_is_skipped_when_it_should_be(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}}})
+        self.start()
+        self.assertIsNone(self.agent_call(agent_id="a1", model="opus"))
+        self.assertIsNotNone(self.agent_call(model="opus"))
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}},
+                         "agents": {"enforce": False}})
+        self.assertIsNone(self.agent_call(model="opus"))
+        self.set_config({"phases": {"plan": {"delegate": True}}})
+        self.assertIsNone(self.agent_call(model="opus"))
+        self.set_config({"phases": {"plan": {"agent": {"model": "haiku"}}}})
+        self.assertIsNone(self.agent_call(model="opus"))
+
+    def test_agent_call_with_malformed_agents_block_is_allowed(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}}})
+        self.start()
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}}, "agents": 5})
+        self.assertIsNone(self.agent_call(model="opus"))
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}},
+                         "agents": {"tier": "nope"}})
+        self.assertIsNone(self.agent_call(model="opus"))
+        self.assertIsNone(self.state().get("agentDenials"))
+
+    def test_agent_denials_are_counted_per_attempt(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}}})
+        self.start()
+        self.agent_call(model="opus")
+        self.agent_call()
+        key = workflow.attempt_key(self.state())
+        self.assertEqual({"attempt": key, "count": 2}, self.state()["agentDenials"])
+        self.assertIsNone(self.agent_call(model="haiku"))
+        self.assertEqual(2, self.state()["agentDenials"]["count"])
+
+        def next_attempt(state):
+            state["attempt"] = state.get("attempt", 0) + 1
+        workflow.update_state(self.root, next_attempt)
+        self.agent_call(model="opus")
+        self.assertEqual({"attempt": workflow.attempt_key(self.state()), "count": 1}, self.state()["agentDenials"])
+
     def test_local_config_picks_a_tier_and_null_removes_one(self):
         self.write_local_config(json.dumps({"agents": {"tier": "light", "tiers": {"heavy": None}}}))
         config = workflow.load_config(self.root)
