@@ -509,6 +509,27 @@ class EngineTest(unittest.TestCase):
             sys.stdin = stdin
             del os.environ["CLAUDE_PROJECT_DIR"]
 
+    def test_hook_entry_points_exit_zero_with_a_malformed_agents_block(self):
+        self.start()
+        loop = {"a": {"escalateTo": "b", "phases": {}}, "b": {"escalateTo": "a", "phases": {}}}
+        bad_blocks = (5, [], {"tier": 7}, {"tier": "nope"}, {"tiers": []}, {"tiers": {"x": 3}},
+                      {"tiers": {"x": {"escalateTo": "x", "phases": {"implement": {"model": 4}}}}},
+                      {"tier": "a", "tiers": loop}, {"maxDenials": "many", "enforce": "yes", "bogus": 1},
+                      {"tier": "light", "tiers": {"light": {"phases": {"plan": {"effort": "huge"}}}}})
+        hook_input = json.dumps({"tool_name": "Agent", "tool_input": {"model": "opus"}})
+        os.environ["CLAUDE_PROJECT_DIR"] = self.root
+        old_stdin = sys.stdin
+        try:
+            for bad in bad_blocks:
+                self.set_config({"agents": bad, "phases": {"plan": {"delegate": True, "agent": [1]}}})
+                for argv in (["stop"], ["pretool"], ["context", "UserPromptSubmit"], ["context", "SessionStart"]):
+                    sys.stdin = io.StringIO(hook_input)
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(0, workflow.main(argv), (bad, argv))
+        finally:
+            sys.stdin = old_stdin
+            del os.environ["CLAUDE_PROJECT_DIR"]
+
     def test_single_mode_allows_git_checkout(self):
         self.start()
         self.assertIsNone(workflow.handle_pretool(

@@ -162,6 +162,7 @@ new one through a link sent by email.
 - **🛡️ No gaming the gates.** Tool configs are fingerprinted, and new `# noqa` or `@Suppress` lines fail the gate. Only you can accept an exception, with `/sl-quality accept`.
 - **📉 Legacy code welcome.** A ratchet gate passes when a number is no worse than before the run. Old warnings don't block new work.
 - **🔒 Never pushes.** `git push` and PR creation are blocked until the work is done. Opening the PR stays your call.
+- **🎚️ Right model per phase.** Named tiers (`light`, `standard`, `heavy`) pick the model and effort of each delegated phase, with a strong reviewer. A run that stalls or keeps getting rejected moves up to the next tier by itself.
 - **🧾 One commit per step.** Feature mode leaves a clean branch: one reviewed, tested commit per planned step. Easy to read, easy to revert.
 - **🛑 Can't run away.** After 15 blocked stops the run stalls and waits for you. A crash in specloop never breaks your session.
 - **📦 Tiny, portable, no extra bill.** Hooks and slash commands in your normal Claude Code session: your subscription, no API keys, no external orchestrator. Pure Python standard library, 3.8+, on macOS, Linux and Windows.
