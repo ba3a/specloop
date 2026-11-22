@@ -32,6 +32,10 @@ A gate's `protect` list names files and directories the run may not change (see 
 
 This is early feedback only. The real protection is the fingerprint check before each gate; see [Why PreToolUse is only early feedback](limitations.md#pretooluse-is-only-early-feedback).
 
+## Agent model and effort
+
+While the owner's run is `active` in a delegated phase with [agent settings](agent-models.md), PreToolUse denies a main-session `Agent` or `Task` call whose `model` or `effort` differs from the required one. See [Enforcement](agent-models.md#enforcement).
+
 ## Commands only the user may run
 
 While a run is `active`, in any chat, PreToolUse denies Bash commands that contain `run.sh advance` or `run.sh quality accept` (whatever the whitespace between the words). The reason says that only the user may run them and names `/sl-advance` and `/sl-quality accept`. Other forms, such as `run.sh quality run` and `run.sh status`, stay allowed. The `advance` command template keeps `disable-model-invocation: true`, so Claude cannot invoke it as a slash command either.

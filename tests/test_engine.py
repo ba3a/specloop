@@ -186,6 +186,186 @@ class EngineTest(unittest.TestCase):
         self.assertNotIn("decision", out or {})
         self.assertEqual("done", self.state()["status"])
 
+    # --- escalation on stall ---------------------------------------------------------
+
+    def escalation_project(self, tier="light", check="exit 1", agents=None, quality=None, max_iterations=2):
+        config = {"maxIterations": max_iterations, "agents": dict({"tier": tier}, **(agents or {})),
+                  "phases": {"implement": {"check": {"type": "command", "command": check}}}}
+        if quality:
+            config["quality"] = quality
+        self.set_config(config)
+        self.start()
+        self.write_run("plan.md", "plan")
+        workflow.handle_stop(self.root, {})  # plan -> implement
+        self.assertEqual("implement", self.state()["phase"])
+
+    def stall_at_limit(self):
+        def at_limit(state):
+            state["iter"] = 1
+        workflow.update_state(self.root, at_limit)
+        return workflow.handle_stop(self.root, {})
+
+    def test_stall_on_tier_light_escalates_to_standard(self):
+        self.escalation_project()
+        attempt = self.state().get("attempt", 0)
+        out = self.stall_at_limit()
+        self.assertEqual("block", out["decision"])
+        first = out["reason"].splitlines()[0]
+        self.assertIn("tier light", first)
+        self.assertIn("tier standard", first)
+        state = self.state()
+        self.assertEqual(("active", "standard", "implement", 0), (
+            state["status"], state["tier"], state["phase"], state["iter"]))
+        self.assertIsNone(state["lastFailure"])
+        self.assertEqual(attempt + 1, state["attempt"])
+        entry = state["history"][-1]
+        self.assertEqual(("escalated", "light", "standard"), (entry["result"], entry["from"], entry["to"]))
+        self.assertIn("implement", entry["reason"])
+
+    def test_escalation_goes_on_to_heavy_and_then_stalls(self):
+        self.escalation_project()
+        self.stall_at_limit()
+        self.assertEqual("heavy", (self.stall_at_limit() and self.state())["tier"])
+        out = self.stall_at_limit()
+        self.assertIn("stalled", out["systemMessage"])
+        self.assertEqual(("stalled", "heavy"), (self.state()["status"], self.state()["tier"]))
+
+    def test_no_escalation_without_tier_target_or_switch(self):
+        for kwargs in ({"tier": None}, {"tier": "heavy"}, {"agents": {"escalateOnStall": False}},
+                       {"tier": "solo", "agents": {"tiers": {"solo": {}}}}):
+            with self.subTest(kwargs=kwargs):
+                workflow.cmd_reset(self.root)
+                self.escalation_project(**kwargs)
+                out = self.stall_at_limit()
+                self.assertIn("stalled", out["systemMessage"])
+                self.assertEqual("stalled", self.state()["status"])
+                self.assertNotIn("escalated", [h.get("result") for h in self.state()["history"]])
+
+    def test_failing_block_gate_can_escalate(self):
+        self.escalation_project(check="exit 0", quality={"gates": {"lint": {"command": "exit 1"}}})
+        out = self.stall_at_limit()
+        self.assertEqual("block", out["decision"])
+        self.assertEqual("standard", self.state()["tier"])
+
+    def test_broken_gate_never_escalates(self):
+        self.escalation_project(check="exit 0", quality={"gates": {"lint": {"command": "exit 127"}}})
+        out = self.stall_at_limit()
+        self.assertNotIn("decision", out)
+        state = self.state()
+        self.assertEqual("paused", state["status"])
+        self.assertNotIn("tier", state)
+
+    def test_changed_gate_mark_drops_escalation(self):
+        self.escalation_project()
+        original = workflow.evaluate_gate
+
+        def evaluate_then_change(root, config, state):
+            outcome = original(root, config, state)
+            workflow.update_state(root, lambda current: current.update(attempt=current.get("attempt", 0) + 1))
+            return outcome
+
+        def at_limit(state):
+            state["iter"] = 1
+        workflow.update_state(self.root, at_limit)
+        with mock.patch.object(workflow, "evaluate_gate", evaluate_then_change):
+            self.assertIsNone(workflow.handle_stop(self.root, {}))
+        state = self.state()
+        self.assertNotIn("tier", state)
+        self.assertEqual(1, state["iter"])
+
+    def test_gate_history_entry_carries_agent_settings(self):
+        self.set_config({"agents": {"tier": "light"},
+                         "phases": {"implement": {"delegate": True, "agent": {"model": "haiku"},
+                                                  "check": {"type": "command", "command": "exit 1"}}}})
+        self.start()
+        self.write_run("plan.md", "plan")
+        workflow.handle_stop(self.root, {})  # plan -> implement
+        workflow.handle_stop(self.root, {})  # implement fails
+        entry = [h for h in self.state()["history"] if h.get("phase") == "implement"][-1]
+        self.assertEqual(("fail", "haiku", "high"), (entry["result"], entry["model"], entry["effort"]))
+
+    def test_gate_history_entry_has_no_settings_without_them(self):
+        for kwargs in ({"tier": None}, {"tier": "light"}):
+            with self.subTest(kwargs=kwargs):
+                workflow.cmd_reset(self.root)
+                self.escalation_project(**kwargs)
+                workflow.handle_stop(self.root, {})
+                entry = [h for h in self.state()["history"] if h.get("phase") == "implement"][-1]
+                self.assertNotIn("model", entry)
+                self.assertNotIn("effort", entry)
+
+    # --- escalation after rejections -------------------------------------------------
+
+    def reject_once(self):
+        """Run the review phase with a rejecting verdict; return the Stop output."""
+        self.write_attempt("review.md", "Fix it.\nVERDICT: CHANGES_REQUESTED")
+        return workflow.handle_stop(self.root, {})
+
+    def reject_project(self, tier="light", rejects=2, agents=None):
+        self.set_config({"agents": dict({"tier": tier, "escalateAfterRejects": rejects}, **(agents or {})),
+                         "phases": {"implement": {"check": {"type": "command", "command": "exit 0"}}}})
+        self.start()
+        self.write_run("plan.md", "plan")
+        workflow.handle_stop(self.root, {})  # plan -> implement
+        workflow.handle_stop(self.root, {})  # implement -> review
+
+    def test_second_rejection_escalates_and_restarts_at_on_reject_phase(self):
+        self.reject_project()
+        out = self.reject_once()
+        self.assertNotIn("Escalated", out["reason"])
+        self.assertEqual((None, 1), (self.state().get("tier"), self.state()["rejectCounts"]["single"]))
+        workflow.handle_stop(self.root, {})  # implement -> review
+        attempt = self.state()["attempt"]
+        out = self.reject_once()
+        first = out["reason"].splitlines()[0]
+        self.assertIn("tier light", first)
+        self.assertIn("tier standard", first)
+        self.assertIn("2 rejections", first)
+        state = self.state()
+        self.assertEqual(("active", "standard", "implement", 0), (
+            state["status"], state["tier"], state["phase"], state["iter"]))
+        self.assertEqual(0, state["rejectCounts"]["single"])
+        self.assertGreater(state["attempt"], attempt)
+        entry = state["history"][-1]
+        self.assertEqual(("escalated", "light", "standard", "2 rejections"), (
+            entry["result"], entry["from"], entry["to"], entry["reason"]))
+
+    def test_rejections_do_not_escalate_without_a_target_or_when_off(self):
+        for kwargs in ({"tier": None}, {"tier": "heavy"}, {"rejects": 0}):
+            with self.subTest(kwargs=kwargs):
+                workflow.cmd_reset(self.root)
+                self.reject_project(**kwargs)
+                for _ in range(3):
+                    out = self.reject_once()
+                    self.assertNotIn("Escalated", out["reason"])
+                    workflow.handle_stop(self.root, {})
+                self.assertNotIn("tier", self.state())
+                self.assertNotIn("escalated", [h.get("result") for h in self.state()["history"]])
+
+    def test_rejection_escalation_ignores_escalate_on_stall(self):
+        self.reject_project(agents={"escalateOnStall": False})
+        self.reject_once()
+        workflow.handle_stop(self.root, {})  # implement -> review
+        out = self.reject_once()
+        self.assertIn("tier standard", out["reason"].splitlines()[0])
+        self.assertEqual("standard", self.state()["tier"])
+
+    def test_changed_gate_mark_drops_rejection_escalation(self):
+        self.reject_project(rejects=1)
+        original = workflow.evaluate_gate
+
+        def evaluate_then_change(root, config, state):
+            outcome = original(root, config, state)
+            workflow.update_state(root, lambda current: current.update(attempt=current.get("attempt", 0) + 1))
+            return outcome
+
+        self.write_attempt("review.md", "Fix it.\nVERDICT: CHANGES_REQUESTED")
+        with mock.patch.object(workflow, "evaluate_gate", evaluate_then_change):
+            self.assertIsNone(workflow.handle_stop(self.root, {}))
+        state = self.state()
+        self.assertNotIn("tier", state)
+        self.assertNotIn("rejectCounts", state)
+
     def test_stalls_after_max_iterations_and_go_resumes(self):
         self.set_test_command("exit 0", max_iterations=2)
         self.start()
@@ -327,6 +507,27 @@ class EngineTest(unittest.TestCase):
         finally:
             sys.stdin.close()
             sys.stdin = stdin
+            del os.environ["CLAUDE_PROJECT_DIR"]
+
+    def test_hook_entry_points_exit_zero_with_a_malformed_agents_block(self):
+        self.start()
+        loop = {"a": {"escalateTo": "b", "phases": {}}, "b": {"escalateTo": "a", "phases": {}}}
+        bad_blocks = (5, [], {"tier": 7}, {"tier": "nope"}, {"tiers": []}, {"tiers": {"x": 3}},
+                      {"tiers": {"x": {"escalateTo": "x", "phases": {"implement": {"model": 4}}}}},
+                      {"tier": "a", "tiers": loop}, {"maxDenials": "many", "enforce": "yes", "bogus": 1},
+                      {"tier": "light", "tiers": {"light": {"phases": {"plan": {"effort": "huge"}}}}})
+        hook_input = json.dumps({"tool_name": "Agent", "tool_input": {"model": "opus"}})
+        os.environ["CLAUDE_PROJECT_DIR"] = self.root
+        old_stdin = sys.stdin
+        try:
+            for bad in bad_blocks:
+                self.set_config({"agents": bad, "phases": {"plan": {"delegate": True, "agent": [1]}}})
+                for argv in (["stop"], ["pretool"], ["context", "UserPromptSubmit"], ["context", "SessionStart"]):
+                    sys.stdin = io.StringIO(hook_input)
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(0, workflow.main(argv), (bad, argv))
+        finally:
+            sys.stdin = old_stdin
             del os.environ["CLAUDE_PROJECT_DIR"]
 
     def test_single_mode_allows_git_checkout(self):
@@ -597,9 +798,10 @@ class EngineTest(unittest.TestCase):
             state["status"] = "active"
             out = workflow.cmd_go(self.root)
             cfg = workflow.load_config(self.root)
-            self.assertEqual(workflow.header(state) + "\n\n" + workflow.phase_instructions(self.root, cfg, state), out)
+            self.assertEqual(workflow.header(state, cfg) + "\n\n" + workflow.phase_instructions(self.root, cfg, state),
+                             out)
             self.assertEqual(
-                workflow.header(state) + "\n\n" + workflow.phase_instructions(self.root, cfg, state),
+                workflow.header(state, cfg) + "\n\n" + workflow.phase_instructions(self.root, cfg, state),
                 workflow.handle_context(self.root, "SessionStart")["hookSpecificOutput"]["additionalContext"])
 
             self.write_run("plan.md", "plan")
@@ -836,6 +1038,329 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(2, len(errors))
         self.assertTrue(any("feature.stepPhases.review.subagent" in e for e in errors))
         self.assertTrue(any("feature.planPhases.feature-plan.subagent" in e for e in errors))
+
+    # --- agents: model and effort per phase ------------------------------------------
+
+    def agents_config(self, agents=None, phases=None):
+        config = workflow.load_config(self.root)
+        if agents is not None:
+            config["agents"] = workflow.deep_merge(config["agents"], agents)
+        if phases:
+            config["phases"] = workflow.deep_merge(config["phases"], phases)
+        return config
+
+    def test_agents_defaults_are_valid(self):
+        config = workflow.load_config(self.root)
+        self.assertEqual([], workflow.validate_agents(config))
+        self.assertEqual([], workflow.validate_config(config))
+        self.assertIsNone(config["agents"]["tier"])
+        self.assertEqual("standard", config["agents"]["tiers"]["light"]["escalateTo"])
+        self.assertEqual({}, workflow.effective_agent(config, {"mode": "single", "phase": "implement"}))
+
+    def test_validate_agents_reports_each_error_class(self):
+        cases = {
+            "agents has an unknown key": {"agents": {"bogus": 1}},
+            "agents.enforce": {"agents": {"enforce": "yes"}},
+            "agents.maxDenials": {"agents": {"maxDenials": -1}},
+            "agents.tiers must be": {"agents": {"tiers": []}},
+            "agents.tiers.x must be an object": {"agents": {"tiers": {"x": 5}}},
+            "agents.tiers.light has an unknown key": {"agents": {"tiers": {"light": {"foo": 1}}}},
+            "agents.tiers.light.phases must be": {"agents": {"tiers": {"light": {"phases": 3}}}},
+            "agents.tiers.light.phases.review must be": {"agents": {"tiers": {"light": {"phases": {"review": 3}}}}},
+            "agents.tiers.light.phases.review has an unknown key":
+                {"agents": {"tiers": {"light": {"phases": {"review": {"x": 1}}}}}},
+            "agents.tiers.light.phases.review.model":
+                {"agents": {"tiers": {"light": {"phases": {"review": {"model": "-bad"}}}}}},
+            "agents.tiers.light.phases.review.effort":
+                {"agents": {"tiers": {"light": {"phases": {"review": {"effort": "ultra"}}}}}},
+            "agents.tier is": {"agents": {"tier": "nope"}},
+            "agents.tiers.light.escalateTo": {"agents": {"tiers": {"light": {"escalateTo": "nope"}}}},
+            "loops back": {"agents": {"tiers": {"heavy": {"escalateTo": "light"}}}},
+            "phases.implement.agent.model": {"phases": {"implement": {"delegate": True, "agent": {"model": ""}}}},
+            "phases.implement.agent.effort": {"phases": {"implement": {"delegate": True, "agent": {"effort": 5}}}},
+            "phases.implement.agent must be": {"phases": {"implement": {"delegate": True, "agent": "sonnet"}}},
+            "is not delegated": {"phases": {"implement": {"agent": {"model": "haiku"}}}},
+        }
+        for fragment, change in cases.items():
+            config = self.agents_config(change.get("agents"), change.get("phases"))
+            errors = workflow.validate_agents(config)
+            self.assertTrue(any(fragment in e for e in errors), (fragment, errors))
+        config = workflow.load_config(self.root)
+        config["feature"]["stepPhases"]["review"]["delegate"] = False
+        config["feature"]["stepPhases"]["review"]["agent"] = {"model": "haiku"}
+        errors = workflow.validate_agents(config)
+        self.assertTrue(any("feature.stepPhases.review.agent" in e and "not delegated" in e for e in errors), errors)
+
+    def test_validate_agents_accepts_inherit_and_never_raises(self):
+        config = self.agents_config(phases={"implement": {"delegate": True,
+                                                          "agent": {"model": "inherit", "effort": "inherit"}}})
+        self.assertEqual([], workflow.validate_agents(config))
+        for broken in (None, [], 5, {"agents": 5}, {"agents": None}, {"agents": {"tiers": {"a": []}, "tier": []}},
+                       {"agents": {"tiers": {"a": {"escalateTo": []}}}}, {"phases": 5}, {"phases": {"x": 5}}):
+            self.assertIsInstance(workflow.validate_agents(broken), list)
+        self.assertTrue(workflow.validate_agents({"agents": 5}))
+
+    def test_go_refuses_on_invalid_agents(self):
+        self.set_config({"agents": {"tier": "nope"}})
+        workflow.cmd_init(self.root, "spec.md")
+        out = workflow.cmd_go(self.root)
+        self.assertIn("agents.tier", out)
+        self.assertIn("config.json", out)
+        self.assertNotEqual("active", self.state()["status"])
+
+    def test_effective_agent_merges_phase_key_and_tier_field_by_field(self):
+        config = self.agents_config({"tier": "light"}, {"implement": {"delegate": True,
+                                                                      "agent": {"model": "opus", "effort": "low"}}})
+        state = {"mode": "single", "phase": "implement"}
+        self.assertEqual({"model": "haiku", "effort": "high"}, workflow.effective_agent(config, state))
+        config["agents"]["tiers"]["light"]["phases"]["implement"] = {"effort": "inherit"}
+        self.assertEqual({"model": "opus", "effort": "low"}, workflow.effective_agent(config, state))
+        config["agents"]["tiers"]["light"]["phases"]["implement"] = {"model": "haiku"}
+        self.assertEqual({"model": "haiku", "effort": "low"}, workflow.effective_agent(config, state))
+
+    def test_effective_agent_phase_key_alone_and_state_tier_wins(self):
+        config = self.agents_config(phases={"implement": {"delegate": True, "agent": {"model": "opus"}}})
+        state = {"mode": "single", "phase": "implement"}
+        self.assertEqual({"model": "opus"}, workflow.effective_agent(config, state))
+        config["agents"]["tier"] = "light"
+        self.assertEqual("light", workflow.run_tier(config, state))
+        self.assertEqual("haiku", workflow.effective_agent(config, state)["model"])
+        state["tier"] = "heavy"
+        self.assertEqual("heavy", workflow.run_tier(config, state))
+        self.assertEqual({"model": "opus", "effort": "high"}, workflow.effective_agent(config, state))
+        state["tier"] = "unknown"
+        self.assertIsNone(workflow.run_tier(config, state))
+
+    def test_effective_agent_is_empty_when_not_applicable(self):
+        config = self.agents_config({"tier": "light"})
+        self.assertEqual({}, workflow.effective_agent(config, {"mode": "single", "phase": "implement"}))  # not delegated
+        config = self.agents_config({"tier": "light"}, {"implement": {"delegate": True}})
+        self.assertEqual({}, workflow.effective_agent(config, {"mode": "single", "phase": workflow.DONE}))
+        self.assertEqual({}, workflow.effective_agent(config, {"mode": "single", "phase": "nonexistent"}))
+        self.assertEqual({"model": "haiku", "effort": "high"},
+                         workflow.effective_agent(config, {"mode": "single", "phase": "plan"}, "implement"))
+        config["agents"]["tiers"]["light"]["escalateTo"] = "nope"
+        self.assertIsNone(workflow.run_tier(config, {"mode": "single", "phase": "implement"}))
+        self.assertEqual({}, workflow.effective_agent(config, {"mode": "single", "phase": "implement"}))
+        self.assertEqual({}, workflow.effective_agent({"agents": 5}, {"mode": "single", "phase": "implement"}))
+
+    def test_effective_agent_in_feature_mode_uses_the_step_graph(self):
+        config = self.agents_config({"tier": "standard"})
+        state = {"mode": "feature", "phase": "review", "stepId": "1"}
+        self.assertEqual({"model": "sonnet", "effort": "high"}, workflow.effective_agent(config, state))
+        planning = {"mode": "feature", "phase": "feature-plan"}
+        self.assertEqual({"model": "sonnet", "effort": "high"}, workflow.effective_agent(config, planning))
+
+    def delegated_implement_prompt(self, tier=None):
+        self.set_config({"phases": {"implement": {"delegate": True}}, "agents": {"tier": tier}})
+        workflow.cmd_init(self.root, "spec.md")
+        state = self.state()
+        state["phase"] = "implement"
+        config = workflow.load_config(self.root)
+        return config, state, workflow.phase_prompt(self.root, config, state)
+
+    def test_preamble_names_agent_settings_of_the_tier(self):
+        config, state, out = self.delegated_implement_prompt("light")
+        self.assertIn("`subagent_type` `specloop-implementer`. Pass `model: \"haiku\"` and `effort: \"high\"` to the "
+                      "Agent tool. Pass it the phase brief", out)
+        self.assertNotIn("{agent_settings}", out)
+
+    def test_preamble_without_settings_is_unchanged(self):
+        config, state, out = self.delegated_implement_prompt()
+        self.assertIn("`subagent_type` `specloop-implementer`. Pass it the phase brief", out)
+        self.assertNotIn("{agent_settings}", out)
+        self.assertNotIn("  ", out.split("--- BEGIN PHASE BRIEF ---")[0])
+
+    def test_delegate_override_without_agent_settings_placeholder_renders(self):
+        self.write_override("delegate", "CUSTOM {subagent}\n{brief}")
+        config, state, out = self.delegated_implement_prompt("light")
+        self.assertTrue(out.startswith("CUSTOM specloop-implementer\n"))
+
+    def test_delegate_override_placeholder_on_its_own_line_leaves_no_gap(self):
+        self.write_override("delegate", "A\n\n{agent_settings}\n\nB\n{brief}")
+        config, state, out = self.delegated_implement_prompt()
+        self.assertTrue(out.startswith("A\n\nB\n"), out[:20])
+
+    def test_header_shows_agent_settings_and_tier(self):
+        config = self.agents_config({"tier": "light"}, {"implement": {"delegate": True}})
+        state = {"mode": "single", "phase": "implement", "iter": 1, "spec": "s.md"}
+        self.assertEqual("[specloop] phase=implement (haiku, effort high, tier light), iteration 1, spec=s.md",
+                         workflow.header(state, config))
+        config["agents"]["tiers"]["light"]["phases"]["implement"] = {"effort": "inherit"}
+        self.assertIn("phase=implement (tier light),", workflow.header(state, config))
+        config["agents"]["tier"] = None
+        self.assertEqual("[specloop] phase=implement, iteration 1, spec=s.md", workflow.header(state, config))
+        config["phases"]["implement"]["agent"] = {"effort": "low"}
+        self.assertIn("phase=implement (effort low),", workflow.header(state, config))
+
+    def test_unused_tier_entries_lists_missing_and_undelegated_phases(self):
+        config = self.agents_config()
+        self.assertEqual([], workflow.unused_tier_entries(config))
+        config["agents"]["tiers"]["light"]["phases"]["ghost"] = {"model": "haiku"}
+        config["feature"]["stepPhases"]["review"]["delegate"] = False
+        config["phases"]["review"]["delegate"] = False
+        self.assertEqual([("heavy", "review"), ("light", "ghost"), ("light", "review"), ("standard", "review")],
+                         workflow.unused_tier_entries(config))
+        self.assertEqual([], workflow.unused_tier_entries({"agents": 5}))
+
+    def test_agent_status_lines_are_empty_without_tier_and_keys(self):
+        config = self.agents_config()
+        self.assertEqual([], workflow.agent_status_lines(config, {"mode": "single", "phase": "plan"}))
+        self.assertEqual([], workflow.agent_status_lines(config, {"mode": "feature", "phase": "feature-plan"}))
+
+    def test_agent_status_lines_single_mode(self):
+        config = self.agents_config({"tier": "light"}, {"implement": {"delegate": True}})
+        config["agents"]["tiers"]["light"]["phases"]["ghost"] = {"model": "haiku"}
+        state = {"mode": "single", "phase": "plan", "history": [
+            {"result": "escalated", "from": "light", "to": "standard", "reason": "stalled"},
+            {"result": "escalated", "from": "standard", "to": "heavy", "reason": "2 rejections"}],
+            "tier": "heavy", "agentSettings": {"attempt": "1-2", "reason": "denied 3 times"}}
+        lines = workflow.agent_status_lines(config, state)
+        self.assertEqual("agents: tier heavy", lines[0])
+        self.assertEqual("agents: escalated from tier standard to tier heavy (2 rejections)", lines[1])
+        self.assertIn("agent phase implement: model opus, effort high", lines)
+        self.assertIn("agents: unused tier entry light.ghost (no delegated phase of that name)", lines)
+        self.assertEqual("agents: settings not applied in attempt 1-2 (denied 3 times)", lines[-1])
+
+    def test_agent_status_lines_feature_mode_and_no_tier(self):
+        config = self.agents_config({"tier": "light"})
+        lines = workflow.agent_status_lines(config, {"mode": "feature", "phase": "feature-plan"})
+        self.assertEqual("agents: tier light", lines[0])
+        self.assertTrue(any(line.startswith("agent plan ") for line in lines))
+        self.assertIn("agent step implement: model haiku, effort high", lines)
+        config["agents"]["tier"] = None
+        config["phases"]["plan"]["delegate"] = True
+        config["phases"]["implement"]["delegate"] = True
+        config["phases"]["implement"]["agent"] = {"effort": "low"}
+        lines = workflow.agent_status_lines(config, {"mode": "single", "phase": "plan"})
+        self.assertEqual(["agents: tier -", "agent phase plan: -", "agent phase implement: effort low"],
+                         [line for line in lines if line.startswith(("agents: tier", "agent phase plan",
+                                                                    "agent phase implement"))])
+
+    def test_agent_status_lines_survive_a_malformed_block(self):
+        for bad in (5, {"tiers": []}, {"bogus": 1}):
+            config = self.agents_config()
+            config["agents"] = bad
+            lines = workflow.agent_status_lines(config, {"mode": "single", "phase": "plan"})
+            self.assertEqual("agents: invalid, settings are not applied", lines[0])
+            self.assertGreater(len(lines), 1)
+        self.assertEqual(1, len(workflow.agent_status_lines(None, {})))
+
+    def test_status_appends_agent_lines_only_when_in_use(self):
+        self.set_config({})
+        self.start()
+        plain = workflow.cmd_status(self.root)
+        self.assertNotIn("agents:", plain)
+        self.set_config({"agents": {"tier": "light"}, "phases": {"implement": {"delegate": True}}})
+        self.assertEqual(plain, workflow.cmd_status(self.root).split("\nagents: tier")[0])
+        self.assertIn("\nagents: tier light", workflow.cmd_status(self.root))
+
+    def agent_call(self, tool="Agent", agent_id=None, **tool_input):
+        hook_input = {"tool_name": tool, "tool_input": tool_input}
+        if agent_id:
+            hook_input["agent_id"] = agent_id
+        out = workflow.handle_pretool(self.root, hook_input)
+        return out["hookSpecificOutput"]["permissionDecisionReason"] if out else None
+
+    def test_agent_call_with_wrong_or_missing_settings_is_denied(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku", "effort": "high"}}},
+                         "agents": {"maxDenials": 100}})
+        self.start()
+        for tool in ("Agent", "Task"):
+            for args in ({}, {"model": "opus", "effort": "high"}, {"model": "haiku"}, {"model": "haiku", "effort": "low"}):
+                reason = self.agent_call(tool, **args)
+                self.assertIsNotNone(reason, (tool, args))
+                for needle in ("subagent_type", "model haiku", "effort high"):
+                    self.assertIn(needle, reason)
+            self.assertIsNone(self.agent_call(tool, model="HAIKU", effort="high"))
+
+    def test_agent_call_enforcement_is_skipped_when_it_should_be(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}}})
+        self.start()
+        self.assertIsNone(self.agent_call(agent_id="a1", model="opus"))
+        self.assertIsNotNone(self.agent_call(model="opus"))
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}},
+                         "agents": {"enforce": False}})
+        self.assertIsNone(self.agent_call(model="opus"))
+        self.set_config({"phases": {"plan": {"delegate": True}}})
+        self.assertIsNone(self.agent_call(model="opus"))
+        self.set_config({"phases": {"plan": {"agent": {"model": "haiku"}}}})
+        self.assertIsNone(self.agent_call(model="opus"))
+
+    def test_agent_call_with_malformed_agents_block_is_allowed(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}}})
+        self.start()
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}}, "agents": 5})
+        self.assertIsNone(self.agent_call(model="opus"))
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}},
+                         "agents": {"tier": "nope"}})
+        self.assertIsNone(self.agent_call(model="opus"))
+        self.assertIsNone(self.state().get("agentDenials"))
+
+    def test_agent_denials_are_counted_per_attempt(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}}})
+        self.start()
+        self.agent_call(model="opus")
+        self.agent_call()
+        key = workflow.attempt_key(self.state())
+        self.assertEqual({"attempt": key, "count": 2}, self.state()["agentDenials"])
+        self.assertIsNone(self.agent_call(model="haiku"))
+        self.assertEqual(2, self.state()["agentDenials"]["count"])
+
+        def next_attempt(state):
+            state["attempt"] = state.get("attempt", 0) + 1
+        workflow.update_state(self.root, next_attempt)
+        self.agent_call(model="opus")
+        self.assertEqual({"attempt": workflow.attempt_key(self.state()), "count": 1}, self.state()["agentDenials"])
+
+    def next_attempt(self):
+        def bump(state):
+            state["attempt"] = state.get("attempt", 0) + 1
+        workflow.update_state(self.root, bump)
+
+    def test_enforcement_gives_up_after_max_denials_and_resets_on_a_new_attempt(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}},
+                         "agents": {"maxDenials": 2}})
+        self.start()
+        self.assertIsNotNone(self.agent_call(model="opus"))
+        self.assertIsNotNone(self.agent_call(model="opus"))
+        self.assertIsNone(self.agent_call(model="opus"))
+        self.assertIsNone(self.agent_call(model="opus"))
+        state = self.state()
+        key = workflow.attempt_key(state)
+        self.assertEqual(key, state["agentSettings"]["attempt"])
+        self.assertIn("model haiku", state["agentSettings"]["reason"])
+        entries = [h for h in state["history"] if h.get("agentSettings") == "not applied"]
+        self.assertEqual(1, len(entries))
+        self.assertIn("model haiku", entries[0]["reason"])
+        self.assertIn("Claude Code version", workflow.agent_settings_note(workflow.load_config(self.root), state))
+        self.next_attempt()
+        self.assertEqual("", workflow.agent_settings_note(workflow.load_config(self.root), self.state()))
+        self.assertIsNotNone(self.agent_call(model="opus"))
+        self.assertEqual(1, self.state()["agentDenials"]["count"])
+
+    def test_stop_message_notes_unapplied_agent_settings(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}},
+                         "agents": {"maxDenials": 1}})
+        self.start()
+        self.agent_call(model="opus")
+        self.agent_call(model="opus")
+        out = workflow.handle_stop(self.root, {"session_id": "s1"})
+        text = out.get("reason") or out.get("systemMessage") or ""
+        self.assertIn("Claude Code version", text)
+
+    def test_local_config_picks_a_tier_and_null_removes_one(self):
+        self.write_local_config(json.dumps({"agents": {"tier": "light", "tiers": {"heavy": None}}}))
+        config = workflow.load_config(self.root)
+        self.assertEqual("light", config["agents"]["tier"])
+        self.assertNotIn("heavy", config["agents"]["tiers"])
+        self.assertIn("standard", config["agents"]["tiers"])
+        self.assertTrue(any("agents.tiers.standard.escalateTo" in e for e in workflow.validate_agents(config)))
+
+    def test_local_config_changes_one_phase_of_one_tier(self):
+        self.write_local_config(json.dumps({"agents": {"tiers": {"light": {"phases": {"implement": {"effort": "low"}}}}}}))
+        entry = workflow.load_config(self.root)["agents"]["tiers"]["light"]["phases"]["implement"]
+        self.assertEqual({"model": "haiku", "effort": "low"}, entry)
 
 
 def valid_steps():
@@ -1858,7 +2383,7 @@ class FeatureModeTest(unittest.TestCase):
         workflow.cmd_reset(self.root)
         workflow.cmd_init(self.root, "spec.md", mode="feature")
         self.assertEqual("[specloop] feature planning, phase=feature-plan, iteration 0, branch=-",
-                         workflow.header(self.state()))
+                         workflow.header(self.state(), workflow.load_config(self.root)))
 
     def test_feature_status_output(self):
         workflow.cmd_init(self.root, "spec.md", mode="feature")
@@ -1901,6 +2426,71 @@ class FeatureModeTest(unittest.TestCase):
     def assertWipSurvives(self):
         self.assertTrue(os.path.exists(os.path.join(self.root, "wip.py")))
         self.assertIn("wip.py", self.git("status", "--porcelain", "--untracked-files=all"))
+
+    # --- escalation on stall ---------------------------------------------------------
+
+    def test_stalled_step_escalates_and_restarts_at_step_initial_phase(self):
+        self.set_config({"maxIterations": 2, "agents": {"tier": "light"},
+                         "phases": {"implement": {"check": {"type": "command", "command": "exit 1"}}}})
+        self.start()
+        self.pass_planning(self.two_steps())
+        workflow.cmd_go(self.root)
+        self.write("wip.py", "work = 1\n")
+        workflow.handle_stop(self.root, {})
+        attempt = self.state()["attempt"]
+        out = workflow.handle_stop(self.root, {})
+        self.assertEqual("block", out["decision"])
+        first = out["reason"].splitlines()[0]
+        self.assertIn("tier light", first)
+        self.assertIn("tier standard", first)
+        state = self.state()
+        self.assertEqual(("active", "standard", "implement", 0, 1), (
+            state["status"], state["tier"], state["phase"], state["iter"], state["stepId"]))
+        self.assertEqual(attempt + 1, state["attempt"])
+        self.assertEqual("escalated", state["history"][-1]["result"])
+        self.assertTrue(os.path.exists(os.path.join(self.root, "wip.py")))
+
+    def test_stalled_review_escalates_back_to_step_initial_phase(self):
+        self.set_config({"maxIterations": 2, "agents": {"tier": "light"},
+                         "phases": {"implement": {"check": {"type": "command", "command": "exit 0"}}}})
+        self.start()
+        self.pass_planning(self.two_steps())
+        workflow.cmd_go(self.root)
+        self.write("a.py", "a = 1\n")
+        workflow.handle_stop(self.root, {})  # implement -> review
+        self.assertEqual("review", self.state()["phase"])
+        out = workflow.handle_stop(self.root, {})  # no verdict, the limit is reached
+        self.assertIn("tier standard", out["reason"].splitlines()[0])
+        self.assertEqual(("implement", 0), (self.state()["phase"], self.state()["iter"]))
+
+    def test_rejections_count_per_step_and_escalate_to_step_initial_phase(self):
+        self.set_config({"agents": {"tier": "light", "escalateAfterRejects": 2},
+                         "phases": {"implement": {"check": {"type": "command", "command": "exit 0"}}}})
+        self.start()
+        self.pass_planning(self.two_steps())
+        workflow.cmd_go(self.root)
+
+        def reject():
+            self.write_attempt("review.md", "Fix it.\nVERDICT: CHANGES_REQUESTED")
+            return workflow.handle_stop(self.root, {})
+
+        self.write("a.py", "a = 1\n")
+        workflow.handle_stop(self.root, {})  # implement -> review
+        self.assertNotIn("Escalated", reject()["reason"])
+        self.assertEqual({"1": 1}, self.state()["rejectCounts"])
+        # a rejection on another step does not add to step 1's count
+        def other_step(state):
+            state["stepId"] = 2
+        workflow.update_state(self.root, other_step)
+        workflow.handle_stop(self.root, {})
+        self.assertNotIn("Escalated", reject()["reason"])
+        self.assertEqual({"1": 1, "2": 1}, self.state()["rejectCounts"])
+        workflow.update_state(self.root, lambda state: state.update(stepId=1))
+        workflow.handle_stop(self.root, {})
+        out = reject()
+        self.assertIn("tier standard", out["reason"].splitlines()[0])
+        state = self.state()
+        self.assertEqual(("standard", "implement", 0), (state["tier"], state["phase"], state["rejectCounts"]["1"]))
 
     def test_replan_request_stalls_by_default(self):
         self.approve(implement_command="echo tests-$((40+2)); exit 1")

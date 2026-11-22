@@ -39,6 +39,7 @@ Nested blocks have one row here and are described on the page of the feature tha
 | `largeSpecWarning` | `maxLines` 200, `maxWords` 2000, `maxPlanItems` 12 | Single-mode size warnings; see [Size warnings](size-warnings.md). |
 | `update` | `mode` `"notify"`, `intervalHours` 24, `timeoutSec` 20 | Update checks for the kit; see [Updates](updates.md). |
 | `quality` | `timeoutSec` 1800, `failFast` false, `legacy` `"baseline"`, no gates | Quality gates that hold a phase until they pass; a passing gate is not rerun while the working tree, HEAD and the gate stay the same ([Reusing a pass](quality-gates.md#reusing-a-pass)); see [Quality gates](quality-gates.md). |
+| `agents` | `tier` null, `enforce` true, `maxDenials` 2, `escalateOnStall` true, `escalateAfterRejects` 2, tiers `light`, `standard`, `heavy` | Model and effort of delegated phases, in named tiers; see [Model and effort per phase](agent-models.md). |
 | `phases` | `plan` → `implement` → `review` | The single-mode phase graph; see [Phases](phases.md). Each phase may name its `subagent`; see [Choosing the subagent](delegation.md#choosing-the-subagent). |
 | `feature` | see [Feature mode](feature-mode.md#configuration-keys) | Feature-mode settings and phase graphs. |
 
@@ -73,3 +74,4 @@ Settings that are yours belong in [`config.local.json`](#personal-configuration-
 - [Phases](phases.md): the phase graph that `phases` configures.
 - [Updates](updates.md): the `update` block and the `CI` variable.
 - [Quality gates](quality-gates.md): the `quality` block, its gate keys and its validation.
+- [Model and effort per phase](agent-models.md): the `agents` block and its tiers.

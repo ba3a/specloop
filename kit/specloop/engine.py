@@ -55,6 +55,7 @@ from typing import Any
 
 BASE_DIR = os.path.join(".claude", "specloop")
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+AGENT_TOOLS = {"Agent", "Task"}  # "Task" is the name older Claude Code versions use
 DONE = "done"
 CHECKLIST_ITEM = re.compile(r"^\s*- \[[ x]\]", re.IGNORECASE | re.MULTILINE)
 STEP_STATUSES = ("pending", "active", "done", "empty")
@@ -162,6 +163,12 @@ def load_config(root):
     config = deep_merge(_read_json(_path(root, "defaults.json")), _read_json(_path(root, "config.json")))
     config = deep_merge(config, _read_local_config(root))
     # Phases explicitly set to null in config.json or config.local.json are removed.
+    agents = config.get("agents")
+    if isinstance(agents, dict) and isinstance(agents.get("tiers"), dict):
+        # A tier (or a tier's phase entry) set to null is removed.
+        agents["tiers"] = {k: dict(v, phases={p: e for p, e in v["phases"].items() if e})
+                           if isinstance(v, dict) and isinstance(v.get("phases"), dict) else v
+                           for k, v in agents["tiers"].items() if v is not None}
     config["phases"] = {k: v for k, v in config.get("phases", {}).items() if v}
     if not isinstance(config.get("feature"), dict):
         config["feature"] = {}
@@ -960,7 +967,11 @@ def phase_prompt(root, config, state):
     if not path:
         return brief
     text = render_phase(_read_text(path), config, state).replace("{subagent}", phase_subagent(config, state))
-    return text.replace("{brief}", brief)
+    sentence = agent_settings_sentence(config, state)
+    if not sentence:  # no gap is left: a placeholder alone on its line goes with the line, else with its space
+        text = re.sub(r"^\{agent_settings\}[ \t]*\r?\n(?:[ \t]*\r?\n)?", "", text, flags=re.MULTILINE)
+        text = re.sub(r"[ \t]*\{agent_settings\}", "", text)
+    return text.replace("{agent_settings}", sentence).replace("{brief}", brief)
 
 
 def failure_path(root):
@@ -978,15 +989,33 @@ def clear_failure(root):
         os.remove(failure_path(root))
 
 
-def header(state):
+def agent_label(config, state):
+    """The phase's subagent settings and the run tier for the header, such as " (haiku, effort high, tier light)";
+    "" when neither applies."""
+    settings = effective_agent(config, state)
+    parts = ([settings["model"]] if "model" in settings else []) + (
+        ["effort " + settings["effort"]] if "effort" in settings else [])
+    tier = run_tier(config, state)
+    return " (%s)" % ", ".join(parts + (["tier " + tier] if tier else [])) if parts or tier else ""
+
+
+def agent_settings_sentence(config, state):
+    """One sentence naming the Agent tool arguments the phase's subagent needs; "" when there are none."""
+    settings = effective_agent(config, state)
+    args = ["`%s: \"%s\"`" % (k, settings[k]) for k in ("model", "effort") if k in settings]
+    return "Pass %s to the Agent tool." % " and ".join(args) if args else ""
+
+
+def header(state, config):
+    label = agent_label(config, state)
     if not is_feature(state):
-        return "[specloop] phase=%s, iteration %d, spec=%s" % (
-            state["phase"], state.get("iter", 0), state.get("spec", "?"))
+        return "[specloop] phase=%s%s, iteration %d, spec=%s" % (
+            state["phase"], label, state.get("iter", 0), state.get("spec", "?"))
     index, step = current_step(state) if in_step(state) else (None, None)
     where = ('feature step %d/%d "%s"' % (index + 1, len(state["approvedSteps"]["steps"]), step["title"])
              if index is not None and step is not None else "feature planning")
-    return "[specloop] %s, phase=%s, iteration %d, branch=%s" % (
-        where, state["phase"], state.get("iter", 0), state.get("branch") or "-")
+    return "[specloop] %s, phase=%s%s, iteration %d, branch=%s" % (
+        where, state["phase"], label, state.get("iter", 0), state.get("branch") or "-")
 
 
 def relative_to_project(root, path):
@@ -1655,11 +1684,148 @@ def _validate_config(config):
             if not (isinstance(value, str) and GATE_NAME.fullmatch(value)):
                 errors.append("%s.%s.subagent is %s; it must be an agent name matching "
                               "[A-Za-z0-9][A-Za-z0-9_-]*" % (where, name, json.dumps(value)))
+    errors.extend(validate_agents(config))
     feature = config.get("feature")
     if isinstance(feature, dict) and feature.get("branchMode", "create") not in BRANCH_MODES:
         errors.append("feature.branchMode is %s; it must be \"create\" or \"current\"" % json.dumps(
             feature["branchMode"]))
     return errors
+
+
+AGENT_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+AGENT_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\[\]-]*")
+AGENTS_KEYS = ("tier", "enforce", "maxDenials", "escalateOnStall", "escalateAfterRejects", "tiers")
+
+
+def _agent_settings_errors(where, entry):
+    """Errors of one {model, effort} object: a phase's `agent` key or a tier's phase entry."""
+    if not isinstance(entry, dict):
+        return ["%s must be an object with 'model' and 'effort'" % where]
+    errors = ["%s has an unknown key %r" % (where, key) for key in entry if key not in ("model", "effort")]
+    model = entry.get("model")
+    if "model" in entry and not (isinstance(model, str) and AGENT_MODEL.fullmatch(model)):
+        errors.append("%s.model is %s; it must match [A-Za-z0-9][A-Za-z0-9._\\[\\]-]* or be \"inherit\"" % (
+            where, json.dumps(model)))
+    effort = entry.get("effort")
+    if "effort" in entry and effort != "inherit" and effort not in AGENT_EFFORTS:
+        errors.append("%s.effort is %s; it must be one of %s or \"inherit\"" % (
+            where, json.dumps(effort), ", ".join(AGENT_EFFORTS)))
+    return errors
+
+
+def _agents_tier_errors(name, tier, tiers):
+    where = "agents.tiers.%s" % name
+    if not isinstance(tier, dict):
+        return ["%s must be an object" % where]
+    errors = ["%s has an unknown key %r" % (where, key) for key in tier if key not in ("escalateTo", "phases")]
+    target = tier.get("escalateTo")
+    if "escalateTo" in tier:
+        if not isinstance(target, str) or target not in tiers:
+            errors.append("%s.escalateTo is %s, which is not a tier" % (where, json.dumps(target)))
+        else:
+            seen = {name}
+            current: Any = target
+            while isinstance(current, str) and current in tiers:
+                if current in seen:
+                    errors.append("%s.escalateTo loops back to tier %s" % (where, json.dumps(current)))
+                    break
+                seen.add(current)
+                nxt = tiers[current]
+                current = nxt.get("escalateTo") if isinstance(nxt, dict) else None
+    phases = tier.get("phases", {})
+    if not isinstance(phases, dict):
+        errors.append("%s.phases must be an object" % where)
+    else:
+        for phase, entry in phases.items():
+            errors.extend(_agent_settings_errors("%s.phases.%s" % (where, phase), entry))
+    return errors
+
+
+def _agents_block_errors(agents):
+    if not isinstance(agents, dict):
+        return ["agents must be an object"]
+    errors = ["agents has an unknown key %r" % key for key in agents if key not in AGENTS_KEYS]
+    for key in ("enforce", "escalateOnStall"):
+        if key in agents and not isinstance(agents[key], bool):
+            errors.append("agents.%s must be true or false" % key)
+    for key in ("maxDenials", "escalateAfterRejects"):
+        if key in agents and not (_is_int(agents[key]) and agents[key] >= 0):
+            errors.append("agents.%s must be a non-negative integer" % key)
+    tiers = agents.get("tiers", {})
+    if not isinstance(tiers, dict):
+        errors.append("agents.tiers must be an object that maps tier names to tiers")
+        tiers = {}
+    for name, tier in tiers.items():
+        errors.extend(_agents_tier_errors(name, tier, tiers))
+    chosen = agents.get("tier")
+    if chosen is not None and (not isinstance(chosen, str) or chosen not in tiers):
+        errors.append("agents.tier is %s, which is not a tier" % json.dumps(chosen))
+    return errors
+
+
+def validate_agents(config):
+    """Validate the `agents` block and the phases' `agent` keys. Return a list of error strings (empty means
+    valid); never raises."""
+    try:
+        errors = _agents_block_errors(config["agents"]) if isinstance(config, dict) and "agents" in config else []
+        for where, graph in _phase_graphs(config) if isinstance(config, dict) else []:
+            for name, phase in graph.items():
+                if not isinstance(phase, dict) or "agent" not in phase:
+                    continue
+                spot = "%s.%s.agent" % (where, name)
+                errors.extend(_agent_settings_errors(spot, phase["agent"]))
+                if not phase.get("delegate"):
+                    errors.append("%s is set, but phase '%s' is not delegated; the main session's model cannot be "
+                                  "set" % (spot, name))
+        return errors
+    except Exception as e:  # validation must never break a hook or a command
+        return ["agents could not be validated: %s" % (str(e) or e.__class__.__name__)]
+
+
+def run_tier(config, state):
+    """Name of the tier the run uses: state.tier, else agents.tier. None when there is none, or when the agents
+    block is invalid or names no such tier."""
+    try:
+        agents = config.get("agents")
+        if not isinstance(agents, dict) or validate_agents(config):
+            return None
+        name = state.get("tier") or agents.get("tier")
+        return name if isinstance(name, str) and name in agents.get("tiers", {}) else None
+    except Exception:
+        return None
+
+
+def effective_agent(config, state, phase=None):
+    """The `model` and `effort` the phase requires of its subagent: its `agent` key, each field replaced by the
+    run tier's entry for the phase when that entry sets it. Fields that are unset or "inherit" are left out; {}
+    for a phase that is not delegated, for DONE and for an invalid agents block."""
+    try:
+        phase = phase or state.get("phase")
+        if not phase or phase == DONE or validate_agents(config):
+            return {}
+        entry = phase_graph(config, state).get(phase)
+        if not isinstance(entry, dict) or not entry.get("delegate"):
+            return {}
+        settings = dict(entry.get("agent") or {})
+        tier = run_tier(config, state)
+        if tier:
+            entry = (config["agents"]["tiers"][tier].get("phases") or {}).get(phase) or {}
+            settings.update({k: v for k, v in entry.items() if k in ("model", "effort") and v and v != "inherit"})
+        return {k: v for k, v in settings.items() if k in ("model", "effort") and v and v != "inherit"}
+    except Exception:
+        return {}
+
+
+def unused_tier_entries(config):
+    """(tier, phase) for each tier phase entry whose phase is in no graph, or in no graph as a delegated phase."""
+    try:
+        used = {name for _, graph in _phase_graphs(config) for name, phase in graph.items()
+                if isinstance(phase, dict) and phase.get("delegate")}
+        tiers = config["agents"]["tiers"]
+        return sorted((tier, phase) for tier, body in tiers.items() if isinstance(body, dict)
+                      and isinstance(body.get("phases"), dict) for phase in body["phases"] if phase not in used)
+    except Exception:
+        return []
 
 
 def config_errors_message(config, errors):
@@ -3398,7 +3564,12 @@ def run_gate(root, config, state, hook_input):
             print("[specloop] dropped the result of phase '%s': the workflow changed during the check" % phase,
                   file=sys.stderr)
             return None
+        note = agent_settings_note(config, current)
         result = apply_gate(root, config, current, outcome, hook_input)
+        if note and isinstance(result, dict):
+            key = "reason" if "reason" in result else "systemMessage"
+            if key in result:
+                result[key] = "%s\n\n%s" % (result[key], note)
         if result is not COMMIT_PENDING:
             current.pop("gate", None)
         elif head:
@@ -3428,7 +3599,7 @@ def apply_gate(root, config, state, outcome, hook_input):
         return pause_for_broken_gate(config, state, session, outcome)
     graph = phase_graph(config, state)
     state["iter"] = state.get("iter", 0) + 1
-    add_history(state, session, phase=phase, result=result, iter=state["iter"])
+    add_history(state, session, phase=phase, result=result, iter=state["iter"], **effective_agent(config, state, phase))
     if result in ("pass", "reject") and verdict_check(config, state):
         seal_attempt(root, config, state)
 
@@ -3472,7 +3643,11 @@ def apply_gate(root, config, state, outcome, hook_input):
     failure_file = _rel("run", FAILURE_FILE)
     if result == "reject":
         archive_review(root, config, state)
-        enter_phase(root, config, state, graph[phase]["check"].get("onReject", "implement"))
+        on_reject = graph[phase]["check"].get("onReject", "implement")
+        escalated = escalate_after_rejects(root, config, state, session, phase, on_reject)
+        if escalated:
+            return escalated
+        enter_phase(root, config, state, on_reject)
         state["lastFailure"] = "review rejected"
         if is_delegated(config, state):
             reason = "Review requested changes. Back to phase '%s'. Full review: %s\n\n%s" % (
@@ -3490,7 +3665,7 @@ def apply_gate(root, config, state, outcome, hook_input):
         else:
             reason = "Phase '%s' is not complete yet. %s\n\nKeep working on phase '%s'.\n\n%s" % (
                 phase, details, phase, phase_instructions(root, config, state))
-    return block_or_stall(root, config, state, phase, reason)
+    return block_or_stall(root, config, state, phase, reason, session)
 
 
 def pause_for_broken_gate(config, state, session, outcome):
@@ -3505,9 +3680,66 @@ def pause_for_broken_gate(config, state, session, outcome):
             outcome["details"], phase, cmd_name(config, "go"), cmd_name(config, "advance")))}
 
 
-def block_or_stall(root, config, state, phase, reason):
-    """Block the stop with `reason`, or stall when the iteration limit is reached."""
+def escalate(root, config, state, session, reason, after=None, restart=None, stall=True):
+    """Move a stalled run to the escalateTo tier of its run tier. Return the Stop result, or None when the run
+    does not escalate (`stall` and escalateOnStall off, no tier, a tier with no escalateTo). Keeps the working tree.
+    `after` words the Stop message (default: the iterations in the phase); `restart` is the phase to enter
+    (default: the step's initial phase in a step, else the current phase)."""
+    try:
+        agents = config.get("agents")
+        tier = run_tier(config, state)
+        if not tier or (stall and not agents.get("escalateOnStall", True)):
+            return None
+        target = agents["tiers"][tier].get("escalateTo")
+        if not target:
+            return None
+    except Exception:
+        return None
+    phase = state["phase"]
+    iterations = state.get("iter", 0)
+    state["tier"] = target
+    state["iter"] = 0
+    state["lastFailure"] = None
+    if restart is None:
+        restart = (config["feature"].get("stepInitialPhase", "implement")
+                   if in_step(state) and not in_replan(config, state) else phase)
+    new_attempt(root, config, state)
+    enter_phase(root, config, state, restart)
+    add_history(state, session, phase=phase, result="escalated", **{"from": tier, "to": target, "reason": reason})
+    return {"decision": "block", "reason": (
+        "Escalated from tier %s to tier %s %s. The model cost changes.\n\n%s" % (
+            tier, target, after or "after %d iterations in phase '%s'" % (iterations, phase),
+            phase_prompt(root, config, state)))}
+
+
+def escalate_after_rejects(root, config, state, session, phase, on_reject):
+    """Count a rejection for the step (single mode: the run). At agents.escalateAfterRejects rejections move the
+    run to the next tier and restart the step. Return the Stop result, or None below the threshold or when the
+    run cannot escalate."""
+    key = str(state["stepId"]) if in_step(state) else "single"
+    counts = state.get("rejectCounts")
+    if not isinstance(counts, dict):
+        counts = state["rejectCounts"] = {}
+    counts[key] = counts.get(key, 0) + 1
+    limit = (config.get("agents") or {}).get("escalateAfterRejects", 0)
+    if not limit or counts[key] < limit:
+        return None
+    count = counts[key]
+    restart = None if in_step(state) and not in_replan(config, state) else on_reject
+    escalated = escalate(root, config, state, session, "%d rejections" % count,
+                         after="after %d rejections in phase '%s'" % (count, phase), restart=restart, stall=False)
+    if escalated:
+        counts[key] = 0
+    return escalated
+
+
+def block_or_stall(root, config, state, phase, reason, session=None):
+    """Block the stop with `reason`, or escalate or stall when the iteration limit is reached."""
     if state["iter"] >= config.get("maxIterations", 15):
+        escalated = escalate(root, config, state, session, "stalled after %d iterations in phase '%s'" % (
+            state["iter"], phase))
+        if escalated:
+            return escalated
         state["status"] = "stalled"
         return {"systemMessage": "[specloop] stalled after %d iterations in phase '%s'. "
                                  "Inspect, then run %s to resume or %s to skip the phase." % (
@@ -3540,7 +3772,7 @@ def apply_commit(root, config, state, commit, before, hook_input):
     drives = state.get("status") == "active" and is_owner(state, hook_input)
     if kind == "failed":
         reason = commit_failed_reason(config, root, state, label, text)
-        return block_or_stall(root, config, state, before["phase"], reason) if drives else {
+        return block_or_stall(root, config, state, before["phase"], reason, hook_input.get("session_id")) if drives else {
             "systemMessage": "[specloop] committing %s failed; see %s." % (label.lower(), _rel("run", FAILURE_FILE))}
     if kind in ("done", "paused") or not drives:
         return {"systemMessage": "[specloop] " + text}
@@ -3555,6 +3787,65 @@ def deny(reason):
         "permissionDecisionReason": "[specloop] " + reason}}
 
 
+AGENT_GIVE_UP_NOTE = ("The agent settings were not applied in this attempt (%s). The Claude Code version may lack "
+                      "the model or effort parameter on the Agent tool.")
+
+
+def agent_settings_note(config, state):
+    """Note for the Stop message and the status output when enforcement gave up in the current attempt, else ""."""
+    try:
+        given_up = state.get("agentSettings")
+        if isinstance(given_up, dict) and given_up.get("attempt") == attempt_key(state):
+            return AGENT_GIVE_UP_NOTE % given_up.get("reason", "no reason recorded")
+    except Exception:
+        pass
+    return ""
+
+
+def agent_call_reason(config, state, required):
+    args = ["subagent_type %s" % phase_subagent(config, state)]
+    args.extend("%s %s" % (key, required[key]) for key in ("model", "effort") if key in required)
+    return "phase '%s' needs fixed agent settings: call the Agent tool again with %s." % (
+        state["phase"], ", ".join(args[:-1]) + " and " + args[-1] if len(args) > 1 else args[0])
+
+
+def check_agent_call(root, config, state, tool_input):
+    """Deny reason for a main-session Agent call that does not carry the phase's required model and effort.
+
+    Counts the denial per attempt. After agents.maxDenials denials the call is allowed and the give-up is
+    recorded in the state and the history; the next attempt enforces again."""
+    required = effective_agent(config, state)
+    if not required:
+        return None
+    if not isinstance(tool_input, dict):
+        tool_input = {}
+    model, effort = tool_input.get("model"), tool_input.get("effort")
+    ok = True
+    if "model" in required:
+        ok = isinstance(model, str) and model.lower() == required["model"].lower()
+    if ok and "effort" in required:
+        ok = isinstance(effort, str) and effort == required["effort"]
+    if ok:
+        return None
+    reason = agent_call_reason(config, state, required)
+    limit = config["agents"].get("maxDenials", 2)
+
+    def apply(current):
+        key = attempt_key(current)
+        previous = current.get("agentDenials")
+        count = previous.get("count", 0) if isinstance(previous, dict) and previous.get("attempt") == key else 0
+        if count < limit:
+            current["agentDenials"] = {"attempt": key, "count": int(count) + 1}
+            return reason
+        given_up = current.get("agentSettings")
+        if isinstance(given_up, dict) and given_up.get("attempt") == key:
+            raise Unchanged()
+        current["agentSettings"] = {"attempt": key, "reason": reason}
+        add_history(current, None, phase=current.get("phase"), agentSettings="not applied", reason=reason)
+        return None
+    return update_state(root, apply)
+
+
 def handle_pretool(root, hook_input):
     state = load_state(root)
     if not state or state.get("status") != "active":
@@ -3564,6 +3855,14 @@ def handle_pretool(root, hook_input):
     tool_input = hook_input.get("tool_input") or {}
     phase = state["phase"]
     owner = is_owner(state, hook_input)
+
+    if tool in AGENT_TOOLS:
+        agents = config.get("agents")
+        if (owner and not hook_input.get("agent_id") and isinstance(agents, dict)
+                and agents.get("enforce") is True and is_delegated(config, state)):
+            reason = check_agent_call(root, config, state, tool_input)
+            return deny(reason) if reason else None
+        return None
 
     if tool in EDIT_TOOLS:
         rel = relative_to_project(root, tool_input.get("file_path") or tool_input.get("notebook_path"))
@@ -3681,7 +3980,7 @@ def workflow_context(root, event, state, hook_input):
                 state.get("branch") or state.get("spec", "?"), cmd_name(config, "go"))
             return {"systemMessage": notice,
                     "hookSpecificOutput": {"hookEventName": event, "additionalContext": notice}}
-        text = header(state)
+        text = header(state, config)
         if is_delegated(config, state):
             text += ("\n[specloop] Phase '%s' is delegated: start one subagent (subagent_type %s) with the phase brief, "
                      "relay a short summary, and finish your turn; do not do the phase's work yourself. If the "
@@ -3811,7 +4110,7 @@ def resume(root, config, state, plan, replan):
         new_attempt(root, config, state)
     # A workflow paused across the upgrade to attempts has no directory yet.
     os.makedirs(attempt_path(root, state), exist_ok=True)
-    out = header(state) + "\n\n" + phase_prompt(root, config, state)
+    out = header(state, config) + "\n\n" + phase_prompt(root, config, state)
     if takeover:
         return ("[specloop] This chat now drives the workflow. Stop any subagent still running in the previous "
                 "chat.\n" + out)
@@ -3920,11 +4219,12 @@ def cmd_status(root):
     state = load_state(root)
     if not state:
         return "No workflow state."
-    late = late_reviews(root, load_config(root), state)
-    quality = quality_status_lines(state)
+    config = load_config(root)
+    late = late_reviews(root, config, state)
+    extra = quality_status_lines(state) + agent_status_lines(config, state)
     if is_feature(state):
-        return "\n".join([feature_status(root, state)] + late + quality)
-    return "\n".join([json.dumps(dict(state, lateReviews=late) if late else state, indent=2)] + quality)
+        return "\n".join([feature_status(root, state)] + late + extra)
+    return "\n".join([json.dumps(dict(state, lateReviews=late) if late else state, indent=2)] + extra)
 
 
 def feature_status(root, state):
@@ -3998,6 +4298,60 @@ def quality_status_lines(state):
         return lines
     except Exception as e:
         return ["quality: unknown (%s)" % e]
+
+
+def _settings_text(settings):
+    parts = ["%s %s" % (key, settings[key]) for key in ("model", "effort") if key in settings]
+    return ", ".join(parts) or "-"
+
+
+def _agent_graph_lines(config, state):
+    """One line per delegated phase of the graphs the run uses: its effective settings."""
+    feature = is_feature(state)
+    probes = [("phase", {"mode": state.get("mode")}, config.get("phases"))]
+    if feature:
+        probes = [("plan", {"mode": "feature"}, config["feature"].get("planPhases")),
+                  ("step", {"mode": "feature", "stepId": "1"}, config["feature"].get("stepPhases"))]
+    lines = []
+    for label, probe, graph in probes:
+        for name, entry in (graph or {}).items():
+            if not isinstance(entry, dict) or not entry.get("delegate"):
+                continue
+            probe_state = dict(probe, phase=name, tier=state.get("tier"))
+            lines.append("agent %s %s: %s" % (label, name, _settings_text(effective_agent(config, probe_state))))
+    return lines
+
+
+def agent_status_lines(config, state):
+    """Lines of /status on agent settings: the tier, the escalation, the settings of each delegated phase, unused
+    tier entries and the not-applied note. Empty when no tier and no phase `agent` key is in use. Never raises."""
+    try:
+        errors = validate_agents(config)
+        graphs = [g for _, g in _phase_graphs(config)]
+        keyed = any(isinstance(p, dict) and "agent" in p for g in graphs for p in g.values())
+        tier = run_tier(config, state)
+        if not errors and not keyed and not tier:
+            return []
+        if errors:
+            return ["agents: invalid, settings are not applied"] + ["agents error: %s" % e for e in errors]
+        lines = ["agents: tier %s" % (tier or "-")]
+        history = state.get("history")
+        escalated = [h for h in (history if isinstance(history, list) else [])
+                     if isinstance(h, dict) and h.get("result") == "escalated"]
+        if escalated:
+            last = escalated[-1]
+            lines.append("agents: escalated from tier %s to tier %s (%s)" % (
+                last.get("from"), last.get("to"), last.get("reason")))
+        lines += _agent_graph_lines(config, state)
+        lines += ["agents: unused tier entry %s.%s (no delegated phase of that name)" % pair
+                  for pair in unused_tier_entries(config)]
+        given_up = state.get("agentSettings")
+        if isinstance(given_up, dict):
+            lines.append("agents: settings not applied in attempt %s (%s)" % (
+                given_up.get("attempt"), given_up.get("reason")))
+        return lines
+    except Exception as e:
+        return ["agents: unknown (%s)" % e]
 
 
 def relative_age(stamp):

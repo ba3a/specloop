@@ -1,6 +1,6 @@
 ## Orchestrator: this phase is delegated to a subagent
 
-Start exactly one subagent with the Agent tool, `subagent_type` `{subagent}`. Pass it the phase brief below word for word as its prompt, from the `--- BEGIN PHASE BRIEF ---` line to the `--- END PHASE BRIEF ---` line. Do nothing else yourself: do not read source files, edit files or run checks.
+Start exactly one subagent with the Agent tool, `subagent_type` `{subagent}`. {agent_settings} Pass it the phase brief below word for word as its prompt, from the `--- BEGIN PHASE BRIEF ---` line to the `--- END PHASE BRIEF ---` line. Do nothing else yourself: do not read source files, edit files or run checks.
 
 If a subagent for this phase is already running, including one the Agent tool reports as running in the background, finish your turn and wait for it. Never start a second one.
 
