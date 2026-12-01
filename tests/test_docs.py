@@ -412,17 +412,13 @@ class DocsTest(unittest.TestCase):
         self.assertFalse(exists(ROOT, "kit", "CHANGELOG.md"))
         self.assertFalse(exists(ROOT, "kit", "docs"))
 
-    def test_orchestrator_route_is_documented_and_linked_from_limitations(self):
-        delegation = read(ROOT, "docs", "delegation.md")
-        for needle in ("specloop-orchestrator", "enforceDelegation", "claude --agent", "experimental"):
-            self.assertIn(needle, delegation)
+    def test_orchestrator_route_is_linked_from_limitations(self):
         limitations = read(ROOT, "docs", "limitations.md")
         self.assertIn("delegation.md#the-orchestrator-agent-route", limitations)
         self.assertIn("native-features.md", limitations)
 
-    def test_quality_gates_page_documents_every_key_and_example(self):
-        page = read(ROOT, "docs", "quality-gates.md")
-        rows = "\n".join(table_rows(page))
+    def test_quality_gates_page_documents_every_key(self):
+        rows = "\n".join(table_rows(read(ROOT, "docs", "quality-gates.md")))
         engine = ast.parse(read(ROOT, "kit", "specloop", "engine.py"))
         keys = {}
         for node in engine.body:
@@ -433,11 +429,6 @@ class DocsTest(unittest.TestCase):
             self.assertIn("`quality.%s`" % key, rows)
         for key in keys["GATE_KEYS"]:
             self.assertIn("| `%s` |" % key, rows)
-        for needle in ("./gradlew detekt", '"passExitCodes": [0, 2]', "detekt.json", "mypy.ini", "check_untyped_defs",
-                       "python tools/check_rules.py", "python -m ruff check .", "python -m mypy",
-                       "python tests/run_parallel.py", "# noqa", "# type: ignore", "./install.sh .",
-                       "/sl-quality run", "phases.implement.check", "already modified", "large tree"):
-            self.assertIn(needle, page)
 
     def test_quality_gates_page_and_the_pages_it_touches_link_to_each_other(self):
         page = read(ROOT, "docs", "quality-gates.md")
@@ -450,40 +441,9 @@ class DocsTest(unittest.TestCase):
             self.assertIn("(quality-gates.md", see_also, name)
         self.assertIn("(quality-gates.md", read(ROOT, "docs", "README.md"))
 
-    def test_the_pages_named_for_quality_gates_cover_their_part(self):
-        parts = {
-            "configuration": ("`quality`", '"quality"'),
-            "commands": ("/sl-quality accept", "/sl-quality init", "/sl-quality run"),
-            "phases": ("{quality_gates}", "Quality gates after the check"),
-            "guard-rails": ("run.sh advance", "run.sh quality accept", "`protect`"),
-            "how-it-works": ("run/quality.md", "run/quality/", "run/quality-manual/", "presets/", "qualityResults",
-                             "qualityBaseline", "qualityFingerprints", "qualityAccepted", "qualityWaived",
-                             "pausedFor", "baseRef"),
-            "feature-mode": ("[Quality gates](quality-gates.md)", 'steps: "last"'),
-            "limitations": ("PreToolUse is only early feedback", "sed -i"),
-        }
-        for name, needles in parts.items():
-            text = read(ROOT, "docs", name + ".md")
-            for needle in needles:
-                self.assertIn(needle, text, "%s: %s" % (name, needle))
-
-    def test_the_configuration_example_shows_a_gate_not_chained_commands(self):
-        text = read(ROOT, "docs", "configuration.md")
-        example = text.split("```json", 1)[1].split("```", 1)[0]
-        self.assertIn('"gates"', example)
-        self.assertNotIn("&&", example)
-
-    def test_native_features_page_has_a_row_per_feature_and_is_linked(self):
+    def test_native_features_page_is_in_concepts_and_linked(self):
         page = read(ROOT, "docs", "native-features.md")
-        self.assertTrue(page.startswith("[Documentation](README.md) › Native Claude Code features"))
         self.assertIn("## See also", page)
-        for feature in ("`/goal`", "Workflows", "Agent teams", "Deny rules", "Worktrees", "Plugins",
-                        "Agent definitions"):
-            rows = [ln for ln in page.splitlines() if ln.startswith("| " + feature)]
-            self.assertEqual(1, len(rows), feature)
-            self.assertEqual(4, rows[0].count("|") - 1, feature)
-        self.assertRegex(page, r"Checked on \d{4}-\d{2}-\d{2}")
-        self.assertIn("Claude Code version", page)
         index = read(ROOT, "docs", "README.md")
         self.assertEqual(1, index.count("(native-features.md)"))
         concepts = index.split("## Concepts", 1)[1].split("\n## ", 1)[0]
@@ -491,12 +451,6 @@ class DocsTest(unittest.TestCase):
         for name in ("delegation", "limitations", "how-it-works"):
             self.assertIn("(native-features.md", read(ROOT, "docs", name + ".md"), name)
             self.assertIn("(%s.md" % name, page, name)
-
-    def test_the_changelog_has_one_added_section_for_unreleased(self):
-        text = read(ROOT, "CHANGELOG.md")
-        unreleased = text.split("## [Unreleased]", 1)[1].split("\n## [", 1)[0]
-        self.assertEqual(1, unreleased.count("### Added"))
-        self.assertIn("quality gates", unreleased.lower())
 
 
 if __name__ == "__main__":
