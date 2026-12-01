@@ -2914,6 +2914,27 @@ class UpdateCheckTest(unittest.TestCase):
         self.assertEqual(announced, data["announced"])
         self.assertEqual(installed, self.fx.read_version())  # a check never changes the clone
 
+    def test_a_fork_follows_the_remote_branch_its_clone_tracks(self):
+        fork = os.path.join(self.fx.root, "fork.git")
+        self.fx.init_repo(fork, bare=True)
+        clone = self.fx.clone
+        self.fx.git(clone, "remote", "add", "fork", fork)
+        self.fx.git(clone, "checkout", "-q", "-b", "dev")
+        self.fx.git(clone, "push", "-q", "-u", "fork", "dev")
+        result = self.fx.run_install("--test-command", "exit 0")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        source = workflow.read_manifest_source(self.root)
+        self.assertEqual(("fork", "dev"), (source["remote"], source["branch"]))
+        installed = self.fx.read_version()
+        commit = self.fx.bump_clone_version("7.0.0")
+        self.fx.git(clone, "push", "-q", "fork", "dev")
+        self.fx.git(clone, "reset", "-q", "--hard", "HEAD~1")
+        self.fx.bump_remote_version("0.9.0")
+        data = self.check()
+        self.assertEqual("7.0.0", data["remote"])
+        self.assertEqual(commit, data["remoteCommit"])
+        self.assertEqual(installed, data["clone"])
+
     def test_success_clears_previous_error(self):
         workflow.save_update_state(self.root, {"error": "old failure"})
         data = self.check()
