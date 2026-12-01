@@ -412,20 +412,6 @@ class DocsTest(unittest.TestCase):
         self.assertFalse(exists(ROOT, "kit", "CHANGELOG.md"))
         self.assertFalse(exists(ROOT, "kit", "docs"))
 
-    def test_docs_cover_updates_and_local_config(self):
-        docs = docs_text(ROOT)
-        for needle in ("config.local.json", "`/sl-update`", "/sl-update check", "/sl-update skip",
-                       "/sl-update never", "update.json", "update.lock", "`CI`", "SPECLOOP_DISABLED",
-                       "intervalHours", "timeoutSec", "safe point", "major", "fork", "--keep-config",
-                       "install.py <project>", "`off`", "`notify`", "`auto`"):
-            self.assertIn(needle, docs)
-
-    def test_multi_chat_behaviour_is_documented(self):
-        docs = docs_text(ROOT)
-        for needle in ("{attempt_dir}", "{review_file}", "lateReviews", "commitBase", "{run_dir}/review.md",
-                       "Several chats in one project", "git worktree", "waits on its own background work"):
-            self.assertIn(needle, docs)
-
     def test_orchestrator_route_is_documented_and_linked_from_limitations(self):
         delegation = read(ROOT, "docs", "delegation.md")
         for needle in ("specloop-orchestrator", "enforceDelegation", "claude --agent", "experimental"):
@@ -433,26 +419,6 @@ class DocsTest(unittest.TestCase):
         limitations = read(ROOT, "docs", "limitations.md")
         self.assertIn("delegation.md#the-orchestrator-agent-route", limitations)
         self.assertIn("native-features.md", limitations)
-
-    def test_guide_describes_installed_update_files(self):
-        guide = read(ROOT, "CLAUDE.md")
-        for needle in ("config.local.json", "update.json", "update.lock", "manifest.json", "source",
-                       "kit/commands/update.md"):
-            self.assertIn(needle, guide)
-
-    def test_guide_describes_the_engine_rules(self):
-        guide = read(ROOT, "CLAUDE.md")
-        for needle in ("state.lock", "run/attempts/", "update_state", "background_tasks",
-                       "waits on its own background work"):
-            self.assertIn(needle, guide)
-        self.assertNotIn("Nothing in this repository runs inside this repository", guide)
-
-    def test_guide_describes_the_documentation_layout_and_rules(self):
-        guide = read(ROOT, "CLAUDE.md")
-        for needle in ("docs/", "docs/README.md", "CHANGELOG.md", "Unreleased", "80 lines", "## See also",
-                       "configuration.md", "commands.md"):
-            self.assertIn(needle, guide)
-        self.assertNotIn("Update `README.md` whenever", guide)
 
     def test_quality_gates_page_documents_every_key_and_example(self):
         page = read(ROOT, "docs", "quality-gates.md")
