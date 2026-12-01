@@ -32,7 +32,7 @@ tools/check_rules.py                  enforces the machine-checkable rules below
 requirements-dev.txt                  pinned ruff and mypy; development only, never imported by kit/ or install.py
 ruff.toml, mypy.ini                   configuration of the ruff and mypy gates
 tests/                                unittest suites for the engine, the installer and the docs
-                                      tests/test_landing.py guards site/landing.md: front matter, known unique section markers, brand files
+                                      tests/test_landing.py guards site/landing.md: front matter, known unique section markers, links and images, brand files
 tests/run_parallel.py                 runs the suites on several worker processes
 tests/gitfixture.py                   git repositories for update tests: built once per process, copied per test
 README.md                             short introduction, at most 80 lines
