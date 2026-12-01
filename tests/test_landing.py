@@ -149,9 +149,28 @@ def problems(root):
             elif marker in seen:
                 found.append("duplicate section marker: " + marker)
             seen.add(marker)
+        found.extend(link_problems(root, body, seen))
     for name in REQUIRED_FILES:
         if not os.path.isfile(os.path.join(root, *name.split("/"))):
             found.append(name + " is missing")
+    return found
+
+
+def link_problems(root, body, markers):
+    """Broken link and image targets of the landing page body, outside fenced code blocks."""
+    found = []
+    for target in LINK.findall(FENCED.sub("", body)):
+        if re.match(r"(https?|mailto):", target):
+            continue
+        if target.startswith("/"):
+            found.append("site address in link: " + target)
+        elif target.startswith("#"):
+            if target[1:] not in markers:
+                found.append("broken anchor: " + target)
+        else:
+            relative = target.split("#")[0].split("?")[0]
+            if not os.path.exists(os.path.join(root, "site", *relative.split("/"))):
+                found.append("broken link: " + target)
     return found
 
 
@@ -207,6 +226,31 @@ class LandingGuardTest(unittest.TestCase):
         self.assertEqual(
             problems(self.root), ["site/brand/logo.svg is missing", "site/card.png is missing"]
         )
+
+    def test_a_missing_relative_image_fails(self):
+        self.write(self.good("hero") + "\n![logo](brand/missing.svg)\n")
+        self.assertEqual(problems(self.root), ["broken link: brand/missing.svg"])
+
+    def test_a_missing_relative_link_fails(self):
+        self.write(self.good("hero") + "\n[docs](../docs/missing.md#top)\n")
+        self.assertEqual(problems(self.root), ["broken link: ../docs/missing.md#top"])
+
+    def test_an_in_page_anchor_without_a_marker_fails(self):
+        self.write(self.good("hero") + "\n[start](#quick-start)\n")
+        self.assertEqual(problems(self.root), ["broken anchor: #quick-start"])
+
+    def test_a_site_address_fails(self):
+        self.write(self.good("hero") + "\n[docs](/docs/)\n")
+        self.assertEqual(problems(self.root), ["site address in link: /docs/"])
+
+    def test_valid_links_external_links_and_fenced_code_pass(self):
+        self.write(
+            self.good("hero", "faq")
+            + "\n![logo](brand/logo.svg?v=2) [card](card.png#x) [faq](#faq)"
+            + " [site](https://example.com/x.md) [mail](mailto:a@example.com)\n"
+            + "```\n[broken](missing.md) [gone](#nowhere)\n```\n"
+        )
+        self.assertEqual(problems(self.root), [])
 
 
 if __name__ == "__main__":
