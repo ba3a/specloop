@@ -4,6 +4,8 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
 ### Added
 
 - Gate history entries in a delegated phase with agent settings carry `model` and `effort` (only those set). See [History](docs/agent-models.md#history).
