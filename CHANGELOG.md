@@ -4,6 +4,8 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 ### Changed
 
 - Agent settings are applied, not demanded: with `agents.enforce`, PreToolUse puts the phase's `model` and `effort` into a main-session `Agent` call that lacks them, instead of denying the call until Claude repeats it. Not yet verified in a live run. See [Enforcement](docs/agent-models.md#enforcement).
