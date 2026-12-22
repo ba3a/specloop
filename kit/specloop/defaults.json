@@ -69,7 +69,6 @@
   "agents": {
     "tier": null,
     "enforce": true,
-    "maxDenials": 2,
     "escalateOnStall": true,
     "escalateAfterRejects": 2,
     "tiers": {

@@ -4,6 +4,17 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- Agent settings are applied, not demanded: with `agents.enforce`, PreToolUse puts the phase's `model` and `effort` into a main-session `Agent` call that lacks them, instead of denying the call until Claude repeats it. Not yet verified in a live run. See [Enforcement](docs/agent-models.md#enforcement).
+- Size warnings no longer stop a run. A big spec starts on the first `/sl-go`, and a plan with too many items shows the warning and continues in `implement`. See [Size warnings](docs/size-warnings.md).
+- The planning and replanning instructions ask for the fewest steps that still make coherent commits, instead of many small steps of about 300 changed lines. See [Feature mode](docs/feature-mode.md).
+- The rule to run long commands in the foreground is only in `delegate.md`, and the rule to run targeted tests is only in the implement phase files. The shipped agents no longer repeat them. An override of `delegate.md` must keep the foreground rule. See [Gates while a subagent runs](docs/delegation.md#gates-while-a-subagent-runs).
+
+### Removed
+
+- `agents.maxDenials`, the denial count, and the "not applied" notes in the history, the Stop message and `/sl-status`. A `config.json` that still sets the key stays valid; the key has no effect. See [Enforcement](docs/agent-models.md#enforcement).
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

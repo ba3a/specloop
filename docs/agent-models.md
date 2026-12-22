@@ -18,7 +18,7 @@ Any delegated phase in `phases`, `feature.planPhases` or `feature.stepPhases` ma
 
 | Key | Values | Meaning |
 |---|---|---|
-| `model` | a name matching `^[A-Za-z0-9][A-Za-z0-9._\[\]-]*$`, such as `haiku`, `sonnet`, `opus` | Passed to the Agent tool as it is, so a new alias needs no specloop release. |
+| `model` | a name matching `^[A-Za-z0-9][A-Za-z0-9._\[\]-]*$`, such as `haiku`, `sonnet`, `opus` | Passed to the Agent tool as it is, so a new alias needs no specloop release. The Agent tool accepts aliases, not full model IDs. |
 | `effort` | `low`, `medium`, `high`, `xhigh`, `max` | Reasoning effort of the subagent. |
 
 Either key may be `"inherit"` or left out. That sets no requirement. An `agent` key on a phase that is not delegated is an error, because the main session's model cannot be set.
@@ -28,8 +28,7 @@ Either key may be `"inherit"` or left out. That sets no requirement. An `agent` 
 | Key | Default | Meaning |
 |---|---|---|
 | `agents.tier` | `null` | Name of the tier the run uses. `null` means no tier. |
-| `agents.enforce` | `true` | Deny a main-session Agent call that does not carry the phase's settings (see [Enforcement](#enforcement)). |
-| `agents.maxDenials` | `2` | Denials per attempt before the check gives up and allows the call. |
+| `agents.enforce` | `true` | Put the phase's settings into a main-session Agent call that does not carry them (see [Enforcement](#enforcement)). |
 | `agents.escalateOnStall` | `true` | Move to the tier's `escalateTo` instead of stalling on `maxIterations` (see [Escalation on stall](#escalation-on-stall)). |
 | `agents.escalateAfterRejects` | `2` | Rejections of a step that move the run to the next tier (see [Escalation after rejections](#escalation-after-rejections)). `0` turns it off. |
 | `agents.tiers` | `light`, `standard`, `heavy` | Named tiers. A tier has `escalateTo` (another tier) and `phases`, which maps a phase name to `{model, effort}`. |
@@ -83,17 +82,16 @@ The context header shows the same settings and the run tier after the phase name
 - `agents: escalated from tier light to tier standard (2 rejections)`, from the latest `escalated` history entry.
 - `agent phase implement: model haiku, effort high` per delegated phase of the graph in use (`agent plan <phase>` and `agent step <phase>` in feature mode); `-` when nothing is set.
 - `agents: unused tier entry light.ghost ...` for a tier entry that names a phase that does not exist or is not delegated.
-- `agents: settings not applied in attempt ...` after [enforcement gave up](#enforcement).
 
 An invalid `agents` block prints `agents: invalid, settings are not applied` and each validation error; the command does not fail.
 
 ## Enforcement
 
-With `agents.enforce: true`, PreToolUse checks every `Agent` call (and `Task`, the name older Claude Code versions use) that the owner's main session makes while the run is `active` in a delegated phase with settings. A call whose `model` differs from the required one (names compare case-insensitively), whose `effort` differs, or that leaves a required one out is denied. The reason names the `subagent_type`, `model` and `effort` to pass, so Claude can retry.
+With `agents.enforce: true`, PreToolUse checks every `Agent` call (and `Task`, the name older Claude Code versions use) that the owner's main session makes while the run is `active` in a delegated phase with settings. When the `model` (names compare case-insensitively) or `effort` differs from the required one or is missing, the hook returns the same call with the required values (`updatedInput`). It denies nothing and approves nothing: the normal permission rules still apply to the call.
 
-Calls from inside a subagent (hook input with `agent_id`) are never checked. `agents.enforce: false` keeps the instruction in the preamble and drops the check. An invalid `agents` block requires nothing and never fails the hook.
+Calls from inside a subagent (hook input with `agent_id`) are never changed. `agents.enforce: false` keeps the instruction in the preamble and drops the rewrite. An invalid `agents` block requires nothing and never fails the hook. Whether Claude Code applies the rewrite to the Agent tool is unverified; without it, the instruction in the preamble is what remains. See [Hacks and limitations](limitations.md#agent-model-and-effort-rewrites-are-unverified).
 
-Each denial is counted per attempt in `agentDenials` in `state.json`. When the count in an attempt reaches `agents.maxDenials`, the next call is allowed, `state.agentSettings` records the attempt and the reason, and the history gets an entry with `agentSettings: "not applied"`. Later calls in that attempt are allowed without more denials. The phase's Stop message says that the settings were not applied and that the Claude Code version may lack the parameter. Enforcement starts again with the next attempt. Enforcement under `claude --agent specloop-orchestrator` is unverified; see [The orchestrator agent route](delegation.md#the-orchestrator-agent-route).
+`agents.maxDenials` from 0.4.0 has no effect any more. A `config.json` that sets it stays valid.
 
 ## History
 

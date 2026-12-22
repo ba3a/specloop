@@ -1514,6 +1514,17 @@ def count_plan_items(root):
         return 0
 
 
+def plan_size_warning(root, config):
+    """Return a warning when run/plan.md has too many checklist items for single mode, else None."""
+    limit = size_limit(config, "maxPlanItems")
+    items = count_plan_items(root)
+    if limit is None or items <= limit:
+        return None
+    return ("Warning: the plan has %d checklist items, above the single-mode limit of %d. The run continues. To "
+            "split the work into commits instead, run %s, %s and then %s." % (
+                items, limit, cmd_name(config, "pause"), cmd_name(config, "reset"), cmd_name(config, "feature")))
+
+
 def fixed_review_path(root, config, state):
     """Path of the current phase's verdict file when the project set one outside the attempt directories."""
     check = verdict_check(config, state)
@@ -1833,7 +1844,8 @@ def _validate_config(config):
 
 AGENT_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 AGENT_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\[\]-]*")
-AGENTS_KEYS = ("tier", "enforce", "maxDenials", "escalateOnStall", "escalateAfterRejects", "tiers")
+AGENTS_KEYS = ("tier", "enforce", "escalateOnStall", "escalateAfterRejects", "tiers")
+RETIRED_AGENTS_KEYS = ("maxDenials",)  # 0.4.0 had it; a config.json that still sets it stays valid
 
 
 def _agent_settings_errors(where, entry):
@@ -1883,13 +1895,14 @@ def _agents_tier_errors(name, tier, tiers):
 def _agents_block_errors(agents):
     if not isinstance(agents, dict):
         return ["agents must be an object"]
-    errors = ["agents has an unknown key %r" % key for key in agents if key not in AGENTS_KEYS]
+    errors = ["agents has an unknown key %r" % key for key in agents
+              if key not in AGENTS_KEYS + RETIRED_AGENTS_KEYS]
     for key in ("enforce", "escalateOnStall"):
         if key in agents and not isinstance(agents[key], bool):
             errors.append("agents.%s must be true or false" % key)
-    for key in ("maxDenials", "escalateAfterRejects"):
-        if key in agents and not (_is_int(agents[key]) and agents[key] >= 0):
-            errors.append("agents.%s must be a non-negative integer" % key)
+    rejects = agents.get("escalateAfterRejects", 0)
+    if not (_is_int(rejects) and rejects >= 0):
+        errors.append("agents.escalateAfterRejects must be a non-negative integer")
     tiers = agents.get("tiers", {})
     if not isinstance(tiers, dict):
         errors.append("agents.tiers must be an object that maps tier names to tiers")
@@ -3705,12 +3718,7 @@ def run_gate(root, config, state, hook_input):
             print("[specloop] dropped the result of phase '%s': the workflow changed during the check" % phase,
                   file=sys.stderr)
             return None
-        note = agent_settings_note(config, current)
         result = apply_gate(root, config, current, outcome, hook_input)
-        if note and isinstance(result, dict):
-            key = "reason" if "reason" in result else "systemMessage"
-            if key in result:
-                result[key] = "%s\n\n%s" % (result[key], note)
         if result is not COMMIT_PENDING:
             current.pop("gate", None)
         elif head:
@@ -3764,21 +3772,12 @@ def apply_gate(root, config, state, outcome, hook_input):
             state.update(phase=DONE, status="done")
             return {"systemMessage": "[specloop] all phases passed - done."}
         enter_phase(root, config, state, next_phase)
-        max_items = size_limit(config, "maxPlanItems")
-        if (phase == "plan" and not is_feature(state) and max_items is not None
-                and not state.get("largePlanAcknowledged")):
-            items = count_plan_items(root)
-            if items > max_items:
-                state["status"] = "paused"
-                state["largePlanItems"] = items
-                return {"systemMessage": (
-                    "[specloop] the plan has %d checklist items, above the single-mode limit of %d. "
-                    "Paused before phase '%s'. Run %s and then %s to split the work into commits, "
-                    "or %s to continue anyway." % (
-                        items, max_items, next_phase, cmd_name(config, "reset"),
-                        cmd_name(config, "feature"), cmd_name(config, "go")))}
-        return {"decision": "block", "reason": "Phase '%s' passed (%s). Now entering phase '%s'.\n\n%s" % (
+        output = {"decision": "block", "reason": "Phase '%s' passed (%s). Now entering phase '%s'.\n\n%s" % (
             phase, details, next_phase, phase_prompt(root, config, state))}
+        warning = plan_size_warning(root, config) if phase == "plan" and not is_feature(state) else None
+        if warning:
+            output["systemMessage"] = "[specloop] " + warning
+        return output
 
     write_failure(root, full)
     failure_file = _rel("run", FAILURE_FILE)
@@ -3928,63 +3927,18 @@ def deny(reason):
         "permissionDecisionReason": "[specloop] " + reason}}
 
 
-AGENT_GIVE_UP_NOTE = ("The agent settings were not applied in this attempt (%s). The Claude Code version may lack "
-                      "the model or effort parameter on the Agent tool.")
-
-
-def agent_settings_note(config, state):
-    """Note for the Stop message and the status output when enforcement gave up in the current attempt, else ""."""
-    try:
-        given_up = state.get("agentSettings")
-        if isinstance(given_up, dict) and given_up.get("attempt") == attempt_key(state):
-            return AGENT_GIVE_UP_NOTE % given_up.get("reason", "no reason recorded")
-    except Exception:
-        pass
-    return ""
-
-
-def agent_call_reason(config, state, required):
-    args = ["subagent_type %s" % phase_subagent(config, state)]
-    args.extend("%s %s" % (key, required[key]) for key in ("model", "effort") if key in required)
-    return "phase '%s' needs fixed agent settings: call the Agent tool again with %s." % (
-        state["phase"], ", ".join(args[:-1]) + " and " + args[-1] if len(args) > 1 else args[0])
-
-
-def check_agent_call(root, config, state, tool_input):
-    """Deny reason for a main-session Agent call that does not carry the phase's required model and effort.
-
-    Counts the denial per attempt. After agents.maxDenials denials the call is allowed and the give-up is
-    recorded in the state and the history; the next attempt enforces again."""
+def agent_call_rewrite(config, state, tool_input):
+    """The input of a main-session Agent call with the phase's required model and effort filled in; None when the
+    call already carries them or the phase requires none."""
     required = effective_agent(config, state)
-    if not required:
+    if not required or not isinstance(tool_input, dict):
         return None
-    if not isinstance(tool_input, dict):
-        tool_input = {}
-    model, effort = tool_input.get("model"), tool_input.get("effort")
-    ok = True
-    if "model" in required:
-        ok = isinstance(model, str) and model.lower() == required["model"].lower()
-    if ok and "effort" in required:
-        ok = isinstance(effort, str) and effort == required["effort"]
-    if ok:
+    model = tool_input.get("model")
+    if isinstance(model, str) and model.lower() == required.get("model", "").lower():
+        required = {k: v for k, v in required.items() if k != "model"}
+    if all(tool_input.get(k) == v for k, v in required.items()):
         return None
-    reason = agent_call_reason(config, state, required)
-    limit = config["agents"].get("maxDenials", 2)
-
-    def apply(current):
-        key = attempt_key(current)
-        previous = current.get("agentDenials")
-        count = previous.get("count", 0) if isinstance(previous, dict) and previous.get("attempt") == key else 0
-        if count < limit:
-            current["agentDenials"] = {"attempt": key, "count": int(count) + 1}
-            return reason
-        given_up = current.get("agentSettings")
-        if isinstance(given_up, dict) and given_up.get("attempt") == key:
-            raise Unchanged()
-        current["agentSettings"] = {"attempt": key, "reason": reason}
-        add_history(current, None, phase=current.get("phase"), agentSettings="not applied", reason=reason)
-        return None
-    return update_state(root, apply)
+    return dict(tool_input, **required)
 
 
 def handle_pretool(root, hook_input):
@@ -4001,8 +3955,9 @@ def handle_pretool(root, hook_input):
         agents = config.get("agents")
         if (owner and not hook_input.get("agent_id") and isinstance(agents, dict)
                 and agents.get("enforce") is True and is_delegated(config, state)):
-            reason = check_agent_call(root, config, state, tool_input)
-            return deny(reason) if reason else None
+            rewritten = agent_call_rewrite(config, state, tool_input)
+            if rewritten is not None:  # no permissionDecision: the normal permission flow still applies
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": rewritten}}
         return None
 
     if tool in EDIT_TOOLS:
@@ -4232,18 +4187,8 @@ def resume(root, config, state, plan, replan):
     if replan is not None and adopt_replan(root, config, state, replan) == "done":
         state.pop("ownerChangedFrom", None)
         return "Replan adopted; no steps remain. " + completion_message(config, state)
-    if not is_feature(state) and state["status"] == "ready" and not state.get("largeSpecAcknowledged"):
-        warning = spec_size_warning(root, config, state.get("spec", ""))
-        if warning and not state.get("largeSpecWarned"):
-            state["largeSpecWarned"] = True
-            return ("%s\n\nThe workflow has not started. Do not plan or implement; show this warning to the user "
-                    "and wait. Running %s again proceeds in single mode anyway." % (warning, cmd_name(config, "go")))
-        if warning:
-            state["largeSpecAcknowledged"] = True
     if state["status"] == "stalled":
         state["iter"] = 0
-    if state["status"] == "paused" and state.get("largePlanItems") and not state.get("largePlanAcknowledged"):
-        state["largePlanAcknowledged"] = True
     state["status"] = "active"
     takeover = "ownerChangedFrom" in state
     state.pop("ownerChangedFrom", None)
@@ -4464,8 +4409,8 @@ def _agent_graph_lines(config, state):
 
 
 def agent_status_lines(config, state):
-    """Lines of /status on agent settings: the tier, the escalation, the settings of each delegated phase, unused
-    tier entries and the not-applied note. Empty when no tier and no phase `agent` key is in use. Never raises."""
+    """Lines of /status on agent settings: the tier, the escalation, the settings of each delegated phase and
+    unused tier entries. Empty when no tier and no phase `agent` key is in use. Never raises."""
     try:
         errors = validate_agents(config)
         graphs = [g for _, g in _phase_graphs(config)]
@@ -4486,10 +4431,6 @@ def agent_status_lines(config, state):
         lines += _agent_graph_lines(config, state)
         lines += ["agents: unused tier entry %s.%s (no delegated phase of that name)" % pair
                   for pair in unused_tier_entries(config)]
-        given_up = state.get("agentSettings")
-        if isinstance(given_up, dict):
-            lines.append("agents: settings not applied in attempt %s (%s)" % (
-                given_up.get("attempt"), given_up.get("reason")))
         return lines
     except Exception as e:
         return ["agents: unknown (%s)" % e]

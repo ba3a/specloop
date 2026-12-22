@@ -2,7 +2,7 @@
 
 # Feature mode
 
-For features too big for one plan → implement → review cycle, load the spec with `/sl-feature` instead of `/sl-spec`. A planning subagent splits the spec into small ordered steps. Each step then runs through its own implement → review cycle and ends in one commit on a dedicated branch.
+For features too big for one plan → implement → review cycle, load the spec with `/sl-feature` instead of `/sl-spec`. A planning subagent splits the spec into ordered steps, as few as still make coherent commits. Each step then runs through its own implement → review cycle and ends in one commit on a dedicated branch.
 
 ```
 /sl-feature specs/big-feature.md   load the spec in feature mode (Claude summarizes it)

@@ -11,12 +11,12 @@ To remove the choice, start the session with `claude --agent specloop-orchestrat
 - *How to notice:* in a delegated phase, the main session reads source files, edits files or runs the tests itself instead of starting one subagent.
 - *How to recover:* run `/sl-pause`, then `/clear`, then `/sl-go`. `/sl-go` re-sends the orchestrator instructions with the phase brief to a clean context.
 
-## Agent model and effort checks are unverified
+## Agent model and effort rewrites are unverified
 
-[Agent model and effort](agent-models.md) depends on four Claude Code behaviors. A check with the `claude` CLI (2.1.325) in a sandbox project could not run: the CLI session was not logged in ("OAuth session expired"). All four are therefore unverified, and the code follows the documented names.
+[Agent model and effort](agent-models.md) depends on these Claude Code behaviors. None was tested in a live run; the code follows the documented names.
 
-- *(a) Input names:* PreToolUse should receive the Agent tool's `model` and `effort` in `tool_input` under those names. Unverified; `handle_pretool` reads `tool_input["model"]` and `tool_input["effort"]`.
-- *(b) Denial reason:* a denied Agent call should reach Claude with its reason. Unverified. If it does not, Claude cannot learn the required settings, and `agents.maxDenials` ends the enforcement.
+- *(a) Input names:* PreToolUse should receive the Agent tool's `model` and `effort` in `tool_input` under those names.
+- *(b) Rewrite:* `updatedInput` should replace the input of an Agent call. The [hooks reference](https://code.claude.com/docs/en/hooks) documents it for PreToolUse in general and does not name the Agent tool. If Claude Code ignores it, only the instruction in the preamble sets the model and effort, and specloop does not notice. In auto mode Claude Code may deny a call that a hook changed; set `agents.enforce` to `false` if that happens.
 - *(c) Override of `inherit`:* a `model` argument should override `model: inherit` of the agent named by `subagent_type`. Unverified. If it does not, the model in the agent file wins.
 - *(d) Orchestrator route:* under `claude --agent specloop-orchestrator` the main thread's Agent calls should carry no `agent_id`. Unverified; see [The orchestrator agent route](delegation.md#the-orchestrator-agent-route).
 

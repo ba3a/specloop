@@ -34,7 +34,7 @@ This is early feedback only. The real protection is the fingerprint check before
 
 ## Agent model and effort
 
-While the owner's run is `active` in a delegated phase with [agent settings](agent-models.md), PreToolUse denies a main-session `Agent` or `Task` call whose `model` or `effort` differs from the required one. See [Enforcement](agent-models.md#enforcement).
+While the owner's run is `active` in a delegated phase with [agent settings](agent-models.md), PreToolUse rewrites a main-session `Agent` or `Task` call whose `model` or `effort` differs from the required one. It does not deny the call. See [Enforcement](agent-models.md#enforcement).
 
 ## Commands only the user may run
 

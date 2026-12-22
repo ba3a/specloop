@@ -11,6 +11,6 @@ While working on step {step_index} of {step_count} ("{step_title}"), a replan wa
 3. Update the rationale in `{run_dir}/plan.md` to explain the new step order.
 4. Leave `{attempt_dir}/replan.md` in place; specloop archives it when the new plan is adopted.
 
-The planning rules still apply: one coherent commit per step, the project builds and tests pass after every step, each step depends only on earlier steps, steps of about 300 changed lines or fewer, and every acceptance criterion of the spec is covered.
+The planning rules still apply: one coherent commit per step, the project builds and tests pass after every step, each step depends only on earlier steps, the fewest steps that still make coherent commits, and every acceptance criterion of the spec is covered.
 
 When `{steps_file}` is updated, finish your turn. specloop validates it and checks it against the approved plan; if a rule is broken you get the errors and must fix them. When it passes, the current step restarts with the new plan.

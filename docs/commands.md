@@ -48,7 +48,7 @@ Delete the state and the `run/` artifacts. Blocked in a chat that is not the own
 
 `/sl-status` also prints one line per gate from the last gate run, and the gates a person waived.
 
-With a tier or a phase `agent` key in use, `/sl-status` also shows the tier, the escalation, the settings of each delegated phase, unused tier entries and settings not applied. See [Status](agent-models.md#status).
+With a tier or a phase `agent` key in use, `/sl-status` also shows the tier, the escalation, the settings of each delegated phase and unused tier entries. See [Status](agent-models.md#status).
 
 ## Notes
 

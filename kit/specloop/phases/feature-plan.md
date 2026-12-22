@@ -1,6 +1,6 @@
 ## Phase: feature-plan
 
-Plan the feature described in the specification at `{spec}` as an ordered sequence of small steps. Each step will later be implemented, reviewed and committed on its own. Do not modify source code in this phase; only write files in `{run_dir}/`.
+Plan the feature described in the specification at `{spec}` as an ordered sequence of steps. Each step will later be implemented, reviewed and committed on its own. Do not modify source code in this phase; only write files in `{run_dir}/`.
 
 1. Read the specification and the code it touches.
 2. Write `{run_dir}/plan.md` with:
@@ -35,7 +35,7 @@ Planning rules:
 - Each step is one coherent, reviewable commit.
 - After every step the project builds and the test command passes.
 - Each step depends only on earlier steps; steps run in array order.
-- Prefer many small steps over a few large ones. As a guideline, keep each step's diff to about 300 changed lines or fewer.
+- Use the fewest steps that still make coherent commits. Every step costs a full implement, review and gate cycle, so merge small related changes into one step. Split a step only when its diff would be hard to review as a whole.
 - Every acceptance criterion in the spec is covered by at least one step.
 
 When both files are written, finish your turn. specloop validates `steps.json`; if it is invalid you get the errors and must fix them. When it is valid, the run pauses so the user can review the plan.

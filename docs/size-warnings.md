@@ -10,8 +10,10 @@ A single plan → implement → review cycle works best for changes that fit in 
 | `largeSpecWarning.maxWords` | `2000` | spec has more words than this |
 | `largeSpecWarning.maxPlanItems` | `12` | `run/plan.md` has more checklist items (`- [ ]` / `- [x]`) than this |
 
-- **Spec size.** `/sl-spec` prints a warning with the spec's line and word counts and the limits. The first `/sl-go` of that run does not start; it repeats the warning. Running `/sl-go` again starts in single mode anyway (state records `largeSpecAcknowledged`). Resuming a run that has already started never warns.
-- **Plan size.** When the `plan` phase passes with too many checklist items, the workflow pauses before `implement` instead of continuing. Either run `/sl-reset` and then `/sl-feature`, or run `/sl-go` to continue in `implement` (state records `largePlanAcknowledged`).
+- **Spec size.** `/sl-spec` prints a warning with the spec's line and word counts and the limits.
+- **Plan size.** When the `plan` phase passes with too many checklist items, you see a warning with the count and the limit.
+
+A warning never stops the run. To split the work into commits, run `/sl-pause` if the run is active, then `/sl-reset` and `/sl-feature`.
 
 Set a key to `null` to disable that check, or the whole block to disable all of them:
 

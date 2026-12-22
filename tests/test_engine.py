@@ -564,7 +564,7 @@ class EngineTest(unittest.TestCase):
         marks = ["[ ]", "[x]", "[X]"]
         return "# Plan\n" + "".join("- %s step %d\n" % (marks[i % 3], i) for i in range(count))
 
-    def test_large_spec_by_lines_warns_on_init_refuses_first_go_starts_on_second(self):
+    def test_large_spec_by_lines_warns_on_init_and_starts_on_first_go(self):
         self.write_spec("line\n" * 201)
         out = workflow.cmd_init(self.root, "spec.md")
         self.assertIn("201 lines", out)
@@ -572,17 +572,7 @@ class EngineTest(unittest.TestCase):
         self.assertIn("/sl-feature", out)
 
         out = workflow.cmd_go(self.root)
-        self.assertIn("201 lines", out)
-        self.assertIn("/sl-go", out)
-        self.assertIn("again", out)
-        self.assertIn("has not started", out)
-        self.assertIn("Do not plan or implement", out)
-        self.assertEqual("ready", self.state()["status"])
-        self.assertIsNone(workflow.handle_stop(self.root, {}))
-
-        out = workflow.cmd_go(self.root)
         self.assertEqual("active", self.state()["status"])
-        self.assertTrue(self.state()["largeSpecAcknowledged"])
         self.assertIn("phase=plan", out)
         self.assertNotIn("201 lines", out)
 
@@ -592,14 +582,13 @@ class EngineTest(unittest.TestCase):
         self.assertIn("2001 words", out)
         self.assertIn("2000", out)
         workflow.cmd_go(self.root)
-        self.assertEqual("ready", self.state()["status"])
+        self.assertEqual("active", self.state()["status"])
 
     def test_spec_within_limits_starts_on_first_go(self):
         out = workflow.cmd_init(self.root, "spec.md")
         self.assertNotIn("/sl-feature", out)
         workflow.cmd_go(self.root)
         self.assertEqual("active", self.state()["status"])
-        self.assertFalse(any(k.startswith("largeSpec") for k in self.state()))
 
     def test_large_spec_warning_block_null_disables_checks(self):
         self.set_config({"largeSpecWarning": None})
@@ -627,53 +616,46 @@ class EngineTest(unittest.TestCase):
         self.assertEqual("block", workflow.handle_stop(self.root, {})["decision"])
         self.assertEqual("active", self.state()["status"])
 
-    def test_resumed_run_never_warns_about_spec_size(self):
-        self.write_spec("line\n" * 201)
-        workflow.cmd_init(self.root, "spec.md")
-        workflow.cmd_go(self.root)
-        workflow.cmd_go(self.root)
-        workflow.cmd_pause(self.root)
-        out = workflow.cmd_go(self.root)
-        self.assertNotIn("201 lines", out)
-        self.assertEqual("active", self.state()["status"])
-
     def test_large_spec_warning_uses_command_prefix(self):
         self.set_config({"commandPrefix": "x-"})
         self.write_spec("line\n" * 201)
         self.assertIn("/x-feature", workflow.cmd_init(self.root, "spec.md"))
-        self.assertIn("/x-go", workflow.cmd_go(self.root))
 
-    def test_plan_over_limit_pauses_then_go_continues_in_implement(self):
+    def test_plan_over_limit_warns_the_user_and_continues(self):
         self.start()
         self.write_run("plan.md", self.plan_items(13))
         out = workflow.handle_stop(self.root, {})
-        self.assertNotIn("decision", out)
-        self.assertIn("13", out["systemMessage"])
-        for name in ("/sl-reset", "/sl-feature", "/sl-go"):
-            self.assertIn(name, out["systemMessage"])
-        self.assertEqual("paused", self.state()["status"])
-        self.assertEqual("implement", self.state()["phase"])
-        self.assertIsNone(workflow.handle_stop(self.root, {}))
-
-        out = workflow.cmd_go(self.root)
-        self.assertIn("phase=implement", out)
-        self.assertTrue(self.state()["largePlanAcknowledged"])
+        self.assertEqual("block", out["decision"])
+        self.assertIn("entering phase 'implement'", out["reason"])
+        for text in ("13", "12", "/sl-pause", "/sl-reset", "/sl-feature"):
+            self.assertIn(text, out["systemMessage"])
         self.assertEqual("active", self.state()["status"])
-        self.assertIn("entering phase 'review'", workflow.handle_stop(self.root, {})["reason"])
+        self.assertEqual("implement", self.state()["phase"])
 
-    def test_plan_at_limit_does_not_pause(self):
+    def test_run_paused_by_an_older_version_for_its_plan_size_resumes(self):
+        self.start()
+        self.write_run("plan.md", self.plan_items(13))
+        workflow.handle_stop(self.root, {})
+        workflow.update_state(self.root, lambda state: state.update(status="paused", largePlanItems=13))
+        self.assertIn("phase=implement", workflow.cmd_go(self.root))
+        self.assertEqual("active", self.state()["status"])
+
+    def test_plan_at_limit_does_not_warn(self):
         self.start()
         self.write_run("plan.md", self.plan_items(12))
         out = workflow.handle_stop(self.root, {})
         self.assertEqual("block", out["decision"])
+        self.assertNotIn("systemMessage", out)
         self.assertEqual("active", self.state()["status"])
         self.assertEqual("implement", self.state()["phase"])
 
-    def test_plan_items_single_key_null_disables_pause(self):
+    def test_plan_items_single_key_null_disables_warning(self):
         self.set_config({"largeSpecWarning": {"maxPlanItems": None}})
         self.start()
         self.write_run("plan.md", self.plan_items(13))
-        self.assertEqual("block", workflow.handle_stop(self.root, {})["decision"])
+        out = workflow.handle_stop(self.root, {})
+        self.assertEqual("block", out["decision"])
+        self.assertNotIn("systemMessage", out)
         self.assertEqual("active", self.state()["status"])
 
     def test_init_removes_stale_run_directory(self):
@@ -1061,7 +1043,7 @@ class EngineTest(unittest.TestCase):
         cases = {
             "agents has an unknown key": {"agents": {"bogus": 1}},
             "agents.enforce": {"agents": {"enforce": "yes"}},
-            "agents.maxDenials": {"agents": {"maxDenials": -1}},
+            "agents.escalateAfterRejects": {"agents": {"escalateAfterRejects": -1}},
             "agents.tiers must be": {"agents": {"tiers": []}},
             "agents.tiers.x must be an object": {"agents": {"tiers": {"x": 5}}},
             "agents.tiers.light has an unknown key": {"agents": {"tiers": {"light": {"foo": 1}}}},
@@ -1214,13 +1196,12 @@ class EngineTest(unittest.TestCase):
         state = {"mode": "single", "phase": "plan", "history": [
             {"result": "escalated", "from": "light", "to": "standard", "reason": "stalled"},
             {"result": "escalated", "from": "standard", "to": "heavy", "reason": "2 rejections"}],
-            "tier": "heavy", "agentSettings": {"attempt": "1-2", "reason": "denied 3 times"}}
+            "tier": "heavy"}
         lines = workflow.agent_status_lines(config, state)
         self.assertEqual("agents: tier heavy", lines[0])
         self.assertEqual("agents: escalated from tier standard to tier heavy (2 rejections)", lines[1])
         self.assertIn("agent phase implement: model opus, effort high", lines)
         self.assertIn("agents: unused tier entry light.ghost (no delegated phase of that name)", lines)
-        self.assertEqual("agents: settings not applied in attempt 1-2 (denied 3 times)", lines[-1])
 
     def test_agent_status_lines_feature_mode_and_no_tier(self):
         config = self.agents_config({"tier": "light"})
@@ -1256,23 +1237,41 @@ class EngineTest(unittest.TestCase):
         self.assertIn("\nagents: tier light", workflow.cmd_status(self.root))
 
     def agent_call(self, tool="Agent", agent_id=None, **tool_input):
+        """The tool input PreToolUse puts in place of the call's own, or None when it leaves the call alone."""
         hook_input = {"tool_name": tool, "tool_input": tool_input}
         if agent_id:
             hook_input["agent_id"] = agent_id
         out = workflow.handle_pretool(self.root, hook_input)
-        return out["hookSpecificOutput"]["permissionDecisionReason"] if out else None
+        if out is None:
+            return None
+        self.assertEqual({"hookEventName", "updatedInput"}, set(out["hookSpecificOutput"]))
+        return out["hookSpecificOutput"]["updatedInput"]
 
-    def test_agent_call_with_wrong_or_missing_settings_is_denied(self):
-        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku", "effort": "high"}}},
-                         "agents": {"maxDenials": 100}})
+    def test_agent_call_with_wrong_or_missing_settings_is_rewritten(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku", "effort": "high"}}}})
         self.start()
+        before = self.state()
         for tool in ("Agent", "Task"):
             for args in ({}, {"model": "opus", "effort": "high"}, {"model": "haiku"}, {"model": "haiku", "effort": "low"}):
-                reason = self.agent_call(tool, **args)
-                self.assertIsNotNone(reason, (tool, args))
-                for needle in ("subagent_type", "model haiku", "effort high"):
-                    self.assertIn(needle, reason)
+                self.assertEqual({"prompt": "p", "subagent_type": "x", "model": "haiku", "effort": "high"},
+                                 self.agent_call(tool, prompt="p", subagent_type="x", **args), (tool, args))
             self.assertIsNone(self.agent_call(tool, model="HAIKU", effort="high"))
+        self.assertEqual(before, self.state())
+
+    def test_agent_call_rewrite_leaves_a_setting_the_phase_does_not_require(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"effort": "high"}}}})
+        self.start()
+        self.assertEqual({"model": "opus", "effort": "high"}, self.agent_call(model="opus"))
+        self.assertIsNone(self.agent_call(model="opus", effort="high"))
+
+    def test_retired_max_denials_key_is_accepted_and_ignored(self):
+        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}},
+                         "agents": {"maxDenials": 0}})
+        self.assertEqual([], workflow.validate_agents(workflow.load_config(self.root)))
+        self.start()
+        self.assertEqual("active", self.state()["status"])
+        for _ in range(4):
+            self.assertEqual({"model": "haiku"}, self.agent_call(model="opus"))
 
     def test_agent_call_enforcement_is_skipped_when_it_should_be(self):
         self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}}})
@@ -1295,59 +1294,6 @@ class EngineTest(unittest.TestCase):
         self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}},
                          "agents": {"tier": "nope"}})
         self.assertIsNone(self.agent_call(model="opus"))
-        self.assertIsNone(self.state().get("agentDenials"))
-
-    def test_agent_denials_are_counted_per_attempt(self):
-        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}}})
-        self.start()
-        self.agent_call(model="opus")
-        self.agent_call()
-        key = workflow.attempt_key(self.state())
-        self.assertEqual({"attempt": key, "count": 2}, self.state()["agentDenials"])
-        self.assertIsNone(self.agent_call(model="haiku"))
-        self.assertEqual(2, self.state()["agentDenials"]["count"])
-
-        def next_attempt(state):
-            state["attempt"] = state.get("attempt", 0) + 1
-        workflow.update_state(self.root, next_attempt)
-        self.agent_call(model="opus")
-        self.assertEqual({"attempt": workflow.attempt_key(self.state()), "count": 1}, self.state()["agentDenials"])
-
-    def next_attempt(self):
-        def bump(state):
-            state["attempt"] = state.get("attempt", 0) + 1
-        workflow.update_state(self.root, bump)
-
-    def test_enforcement_gives_up_after_max_denials_and_resets_on_a_new_attempt(self):
-        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}},
-                         "agents": {"maxDenials": 2}})
-        self.start()
-        self.assertIsNotNone(self.agent_call(model="opus"))
-        self.assertIsNotNone(self.agent_call(model="opus"))
-        self.assertIsNone(self.agent_call(model="opus"))
-        self.assertIsNone(self.agent_call(model="opus"))
-        state = self.state()
-        key = workflow.attempt_key(state)
-        self.assertEqual(key, state["agentSettings"]["attempt"])
-        self.assertIn("model haiku", state["agentSettings"]["reason"])
-        entries = [h for h in state["history"] if h.get("agentSettings") == "not applied"]
-        self.assertEqual(1, len(entries))
-        self.assertIn("model haiku", entries[0]["reason"])
-        self.assertIn("Claude Code version", workflow.agent_settings_note(workflow.load_config(self.root), state))
-        self.next_attempt()
-        self.assertEqual("", workflow.agent_settings_note(workflow.load_config(self.root), self.state()))
-        self.assertIsNotNone(self.agent_call(model="opus"))
-        self.assertEqual(1, self.state()["agentDenials"]["count"])
-
-    def test_stop_message_notes_unapplied_agent_settings(self):
-        self.set_config({"phases": {"plan": {"delegate": True, "agent": {"model": "haiku"}}},
-                         "agents": {"maxDenials": 1}})
-        self.start()
-        self.agent_call(model="opus")
-        self.agent_call(model="opus")
-        out = workflow.handle_stop(self.root, {"session_id": "s1"})
-        text = out.get("reason") or out.get("systemMessage") or ""
-        self.assertIn("Claude Code version", text)
 
     def test_local_config_picks_a_tier_and_null_removes_one(self):
         self.write_local_config(json.dumps({"agents": {"tier": "light", "tiers": {"heavy": None}}}))

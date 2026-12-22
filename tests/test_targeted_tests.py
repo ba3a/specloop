@@ -1,4 +1,4 @@
-"""Implement agents run targeted tests; the quality gates run the full suite."""
+"""Implement phases ask for targeted tests; the quality gates run the full suite."""
 
 import os
 import re
@@ -6,7 +6,6 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FILES = (
-    ("kit", "agents", "specloop-implementer.md"),
     ("kit", "specloop", "phases", "step-implement.md"),
     ("kit", "specloop", "phases", "implement.md"),
 )
