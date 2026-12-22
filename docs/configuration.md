@@ -32,7 +32,7 @@ Nested blocks have one row here and are described on the page of the feature tha
 | `commandPrefix` | `"sl-"` | Prefix of the slash commands, as set by the installer's `--prefix`. Used in every message the engine prints. |
 | `initialPhase` | `"plan"` | First phase of a single-mode run. |
 | `maxIterations` | `15` | Blocked stops per phase (per step in feature mode) before the run goes to `stalled`. |
-| `checkTimeoutSec` | `900` | Timeout for a `command` check. |
+| `checkTimeoutSec` | `900` | Timeout for a `command` check; see [Timeouts](#timeouts). |
 | `maxOutputChars` | `4000` | Check output and review text are truncated to this many characters in stop messages (`run/last-failure.md` keeps everything). |
 | `shell` | `"bash"` | Shell that runs `command` checks (Git Bash on Windows). |
 | `blockedCommandsUntilDone` | `git push`, `gh pr create`, `gh pr merge` | Bash commands denied while a run is active, in both modes; see [Guard rails](guard-rails.md#blocked-commands-in-both-modes). |
@@ -42,6 +42,12 @@ Nested blocks have one row here and are described on the page of the feature tha
 | `agents` | `tier` null, `enforce` true, `maxDenials` 2, `escalateOnStall` true, `escalateAfterRejects` 2, tiers `light`, `standard`, `heavy` | Model and effort of delegated phases, in named tiers; see [Model and effort per phase](agent-models.md). |
 | `phases` | `plan` → `implement` → `review` | The single-mode phase graph; see [Phases](phases.md). Each phase may name its `subagent`; see [Choosing the subagent](delegation.md#choosing-the-subagent). |
 | `feature` | see [Feature mode](feature-mode.md#configuration-keys) | Feature-mode settings and phase graphs. |
+
+## Timeouts
+
+A check, [quality gate](quality-gates.md#broken-gates) or git call that exceeds its timeout is killed with every process it started. If specloop cannot confirm that they are gone, the message adds `some of its processes may still be running`; stop them by hand before the next attempt. On Linux and macOS, a process that starts its own session (`setsid`) is not killed and not reported.
+
+Processes that a command leaves behind when it finishes in time, such as a build daemon, keep running.
 
 ## Personal configuration: config.local.json
 

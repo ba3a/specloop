@@ -1294,7 +1294,8 @@ class BudgetTest(GateProject):
         original = workflow.run_limited
 
         def spy(args, timeout, *a, **kw):
-            timeouts.append(timeout)
+            if args[0] != "git":  # The engine's own git calls are not gates.
+                timeouts.append(timeout)
             return original(args, timeout, *a, **kw)
 
         started = time.monotonic()
@@ -2676,7 +2677,8 @@ class RatchetTest(GateProject):
         original = workflow.run_limited
 
         def spy(args, timeout, *a, **kw):
-            timeouts.append(timeout)
+            if args[0] != "git":  # The engine's own git calls are not gates.
+                timeouts.append(timeout)
             return original(args, timeout, *a, **kw)
 
         with mock.patch.object(workflow, "run_limited", side_effect=spy):

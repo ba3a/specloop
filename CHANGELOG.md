@@ -41,6 +41,7 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 
 ### Fixed
 
+- On Windows, a check, gate or git call that times out is now killed with every process it started. Processes started through Git Bash often survived and slowed down the retry. If processes may still be running, the timeout message says so. See [Timeouts](docs/configuration.md#timeouts).
 - Tests no longer inherit `CLAUDE_PROJECT_DIR`. Under the quality gates, a hook subprocess in `tests/test_multi_chat.py` paused the real run instead of the test project.
 - A `verdict` check no longer approves a review that only mentions `VERDICT: APPROVE`, for example inside a sentence, a code block or a quotation, while requesting changes. The check now reads whole verdict lines and the last one wins; a marker in a fenced or indented code block or a blockquote does not count. `reject` is optional. See [Verdict lines](docs/phases.md#verdict-lines).
 

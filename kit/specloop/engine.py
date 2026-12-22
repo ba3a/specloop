@@ -435,54 +435,193 @@ def cmd_name(config, name):
 
 # --- bounded subprocesses ------------------------------------------------------------------
 
-RunResult = collections.namedtuple("RunResult", "returncode stdout stderr timed_out")
-KILL_WAIT_SEC = 5  # How long to wait for a killed process to be reaped.
+RunResult = collections.namedtuple("RunResult", "returncode stdout stderr timed_out leftovers")
+KILL_WAIT_SEC = 5  # How long to wait for killed processes to be gone.
+CREATE_SUSPENDED = 0x4
 
 
-def _kill_process_tree(proc):
-    """Kill proc and every process it started. Never raises."""
+class _WindowsJob:
+    """A Windows Job Object: every process started inside it belongs to it, whatever its parent is.
+
+    Parent pids are not enough to find a process tree: Git Bash starts programs through intermediate
+    processes that exit, and `taskkill /T` cannot follow the chain past them. Closing the job kills what is
+    in it, also when this process dies, until release() is called. Raises when the API is not available."""
+
+    KILL_ON_JOB_CLOSE = 0x2000
+    ACCOUNTING_INFO, EXTENDED_LIMIT_INFO = 1, 9
+
+    def __init__(self):
+        import ctypes  # Only Windows needs it, and some Python builds elsewhere lack it.
+        from ctypes import wintypes
+        api: Any = ctypes
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", BasicLimits), ("IoInfo", ctypes.c_uint64 * 6),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        class Accounting(ctypes.Structure):
+            _fields_ = [("Times", ctypes.c_int64 * 4), ("TotalPageFaultCount", wintypes.DWORD),
+                        ("TotalProcesses", wintypes.DWORD), ("ActiveProcesses", wintypes.DWORD),
+                        ("TotalTerminatedProcesses", wintypes.DWORD)]
+
+        self._ctypes, self._limits_type, self._accounting_type = ctypes, ExtendedLimits, Accounting
+        kernel32 = api.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        kernel32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
+                                                       wintypes.DWORD, wintypes.LPVOID]
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._kernel32 = kernel32
+        self._resume = api.WinDLL("ntdll").NtResumeProcess
+        self._resume.argtypes = [wintypes.HANDLE]
+        self._handle = kernel32.CreateJobObjectW(None, None)
+        if not self._handle:
+            raise OSError("CreateJobObject failed (error %d)" % api.get_last_error())
+        if not self._set_limits(self.KILL_ON_JOB_CLOSE):
+            error = api.get_last_error()
+            self.close()
+            raise OSError("SetInformationJobObject failed (error %d)" % error)
+
+    def _set_limits(self, flags):
+        limits = self._limits_type()
+        limits.BasicLimitInformation.LimitFlags = flags
+        return bool(self._kernel32.SetInformationJobObject(
+            self._handle, self.EXTENDED_LIMIT_INFO, self._ctypes.byref(limits), self._ctypes.sizeof(limits)))
+
+    def assign(self, proc):
+        return bool(self._kernel32.AssignProcessToJobObject(self._handle, int(proc._handle)))
+
+    def resume(self, proc):
+        """Start a process created with CREATE_SUSPENDED. Popen closes the thread handle that the
+        documented ResumeThread needs, so resume the process as a whole."""
+        return self._resume(int(proc._handle)) == 0
+
+    def active(self):
+        """How many processes in the job are running; None when that cannot be read."""
+        info = self._accounting_type()
+        if not self._kernel32.QueryInformationJobObject(
+                self._handle, self.ACCOUNTING_INFO, self._ctypes.byref(info), self._ctypes.sizeof(info), None):
+            return None
+        return info.ActiveProcesses
+
+    def terminate(self):
+        """Kill every process in the job. Return True once none is left, False if some outlast KILL_WAIT_SEC."""
+        self._kernel32.TerminateJobObject(self._handle, 1)
+        deadline = time.monotonic() + KILL_WAIT_SEC
+        while self.active() != 0:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
+
+    def release(self):
+        """Let the processes still in the job outlive it, such as a build daemon the command started."""
+        self._set_limits(0)
+
+    def close(self):
+        self._kernel32.CloseHandle(self._handle)
+
+
+def _start_process(args, **kwargs):
+    """Start args so that its whole process tree can be killed later. Return (proc, job); job is None on
+    POSIX, where the process leads its own group, and on Windows when no job can be used."""
+    if os.name != "nt":
+        return subprocess.Popen(args, start_new_session=True, **kwargs), None
     try:
-        if os.name == "nt":
-            # /T needs the parent alive to find its children, so kill the tree before the parent.
+        job = _WindowsJob()
+    except Exception:
+        return subprocess.Popen(args, **kwargs), None
+    try:
+        # Suspended, so that it cannot start a child before it is in the job.
+        proc = subprocess.Popen(args, creationflags=CREATE_SUSPENDED, **kwargs)
+        assigned = job.assign(proc)
+        if not job.resume(proc):
+            proc.kill()
+            raise OSError("the process could not be resumed after its start")
+    except BaseException:
+        job.close()
+        raise
+    if not assigned:
+        job.close()
+        return proc, None
+    return proc, job
+
+
+def _kill_process_tree(proc, job=None):
+    """Kill proc and every process it started. Return True when they are known to be gone. Never raises."""
+    gone = False
+    try:
+        if job is not None:
+            gone = job.terminate()
+        elif os.name == "nt":
+            # /T needs the parent alive to find its children, so kill the tree before the parent. It misses
+            # processes whose parent has exited, so its success proves nothing.
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         else:
             os.killpg(proc.pid, signal.SIGKILL)
+            gone = True
+    except ProcessLookupError:
+        gone = True
     except Exception:
         pass
     try:
         proc.kill()
     except Exception:
         pass
+    try:
+        proc.wait(timeout=KILL_WAIT_SEC)
+    except Exception:
+        return False
+    return gone
+
+
+def leftovers_note(proc):
+    """What to add to the timeout message of a RunResult: empty unless processes may have survived."""
+    return "; some of its processes may still be running" if proc.leftovers else ""
 
 
 def run_limited(args, timeout, cwd=None, env=None, merge_stderr=False):
-    """Run a command for at most timeout seconds. Return RunResult(returncode, stdout, stderr, timed_out)
-    with the output as bytes; with merge_stderr the output holds both streams and stderr is empty.
+    """Run a command for at most timeout seconds. Return RunResult(returncode, stdout, stderr, timed_out,
+    leftovers) with the output as bytes; with merge_stderr the output holds both streams and stderr is empty.
 
     The output goes to temporary files, not pipes, so a descendant that outlives the command and keeps
     the streams open cannot block the call. On timeout the whole process tree is killed (a new session
-    and killpg on POSIX, taskkill /T on Windows) and returncode is None. stdin is the null device.
+    and killpg on POSIX, a job object on Windows) and returncode is None; `leftovers` is True when the tree
+    is not known to be gone. A POSIX process that moved to a session of its own is not found. Without a
+    timeout, processes the command left behind keep running. stdin is the null device.
     Raises OSError when the executable cannot be started."""
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        kwargs: Any = {} if os.name == "nt" else {"start_new_session": True}
-        proc = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
-                                stderr=subprocess.STDOUT if merge_stderr else err, **kwargs)
-        timed_out = False
+        proc, job = _start_process(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                   stderr=subprocess.STDOUT if merge_stderr else err)
+        timed_out = leftovers = False
         try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_process_tree(proc)
             try:
-                proc.wait(timeout=KILL_WAIT_SEC)
-            except Exception:
-                pass
+                proc.wait(timeout=timeout)
+                if job is not None:
+                    job.release()
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                leftovers = not _kill_process_tree(proc, job)
+        finally:
+            if job is not None:
+                job.close()
         streams = []
         for stream in (out, err):
             stream.seek(0)
             streams.append(stream.read())
-        return RunResult(None if timed_out else proc.returncode, streams[0], streams[1], timed_out)
+        return RunResult(None if timed_out else proc.returncode, streams[0], streams[1], timed_out, leftovers)
 
 
 # --- Update checker building blocks -------------------------------------------------------
@@ -628,7 +767,7 @@ def update_git(path, timeout, *args):
     except OSError as e:
         return False, "", "git could not be run: %s" % e
     if proc.timed_out:
-        return False, "", "git %s timed out after %ss" % (args[0], timeout)
+        return False, "", "git %s timed out after %ss%s" % (args[0], timeout, leftovers_note(proc))
     output = proc.stdout.decode("utf-8", errors="replace").strip()
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
@@ -1239,7 +1378,7 @@ def check_phase(root, config, phase_config, state):
         except OSError as e:
             return _same("fail", "Check command could not be run: %s" % e)
         if proc.timed_out:
-            return _same("fail", "Check command timed out: %s" % check["command"])
+            return _same("fail", "Check command timed out%s: %s" % (leftovers_note(proc), check["command"]))
         output = proc.stdout.decode("utf-8", errors="replace")
         if proc.returncode == 0:
             return "pass", "`%s` succeeded" % check["command"], ""
@@ -2164,6 +2303,7 @@ def run_quality_gate(root, config, state, name, gate, budget_left=None, command=
                 reason = "timed out after %s seconds" % _seconds_text(timeout)
                 if limited_by_budget:
                     reason += " (all that was left of the time budget for all gates)"
+                reason += leftovers_note(proc)
             else:
                 reason = SHELL_EXIT_REASONS.get(exit_code)
             if reason:
@@ -2842,8 +2982,9 @@ def tree_key(root, config):
     timeout = config.get("feature", {}).get("gitTimeoutSec", 60)
 
     def run(args, env=None):
-        proc = subprocess.run(["git"] + args, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, timeout=timeout)
+        proc = run_limited(["git"] + args, timeout, cwd=root, env=env)
+        if proc.timed_out:
+            raise subprocess.TimeoutExpired("git", timeout)
         return proc.stdout.decode("utf-8", errors="replace").strip() if proc.returncode == 0 else None
 
     fd, temp = tempfile.mkstemp(prefix="specloop-index-")
@@ -3099,7 +3240,7 @@ def git(root, config, *args, raw=False):
     except OSError as e:
         return False, "git could not be run: %s" % e
     if proc.timed_out:
-        return False, "git %s timed out" % " ".join(args)
+        return False, "git %s timed out%s" % (" ".join(args), leftovers_note(proc))
     output = proc.stdout.decode("utf-8", errors="replace")
     return proc.returncode == 0, output if raw else output.strip()
 
@@ -4958,7 +5099,7 @@ def apply_update(root, config):
     if proc.timed_out or proc.returncode != 0:
         return False, ("[specloop] The installer %s in %s; the kit may be partly updated. Run it again by hand: "
                        "%s\n%s" % ("timed out" if proc.timed_out else "failed (exit %s)" % proc.returncode,
-                                   source["path"], " ".join(command), tail(output, 800)))
+                                   source["path"] + leftovers_note(proc), " ".join(command), tail(output, 800)))
     new_version = _read_version_file(_path(root, "VERSION")) or "unknown"
     merge_update_state(root, installed=new_version, clone=new_version)
     lines = ["[specloop] Updated %s -> %s (from %s)." % (installed or "unknown", new_version, source["path"])]

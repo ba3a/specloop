@@ -237,7 +237,7 @@ The output lists every accepted change: `protected file <path> (changed|created|
 A gate is `broken` when it cannot give an answer, so neither the agent nor a retry of the same code can fix it:
 
 - its command exits with 126 or 127, the shell's codes for "not executable" and "not found", for example a tool that is not installed;
-- it runs longer than its `timeoutSec` and is killed with every process it started;
+- it runs longer than its `timeoutSec` and is killed with every process it started (see [Timeouts](configuration.md#timeouts));
 - its command cannot be started at all, for example because the `shell` does not exist;
 - its [metric](#pass-criteria) cannot be read: the file is missing, the pattern matches nothing, the document is not valid JSON, the key is missing or the value is not a number;
 - its [ratchet baseline](#existing-problems) cannot be measured, for any of the reasons above;
