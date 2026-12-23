@@ -12,6 +12,15 @@
     "timeoutSec": 1800,
     "failFast": false,
     "legacy": "baseline",
+    "mode": "local",
+    "github": {
+      "allowPush": false,
+      "remote": "origin",
+      "branchPrefix": "specloop-ci/",
+      "startTimeoutSec": 300,
+      "pollSec": 15,
+      "onUnavailable": "pause"
+    },
     "gates": {}
   },
   "feature": {

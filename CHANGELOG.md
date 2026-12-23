@@ -4,6 +4,10 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- Configuration keys for gates that run on GitHub Actions: `quality.mode`, `quality.github`, and the gate keys `runOn` and `github`. `/sl-go` and the Stop hook validate them. Nothing runs on GitHub yet. See [GitHub gates](docs/github-gates.md).
+
 ## [0.5.0] - 2026-12-22
 
 ### Changed

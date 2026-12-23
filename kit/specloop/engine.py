@@ -1614,9 +1614,18 @@ def late_reviews(root, config, state):
 # --- quality gates ---------------------------------------------------------------
 
 GATE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
-QUALITY_KEYS = ("timeoutSec", "failFast", "legacy", "gates")
+QUALITY_KEYS = ("timeoutSec", "failFast", "legacy", "gates", "mode", "github")
 GATE_KEYS = ("command", "phases", "steps", "level", "timeoutSec", "hint", "passExitCodes", "metric", "legacy",
-             "changedGlob", "protect", "forbid")
+             "changedGlob", "protect", "forbid", "runOn", "github")
+QUALITY_GITHUB_KEYS = ("allowPush", "remote", "branchPrefix", "workflow", "startTimeoutSec", "pollSec",
+                       "onUnavailable")
+GATE_GITHUB_KEYS = ("workflow", "jobs", "logFrom")
+# The `quality.github` block of defaults.json. The fingerprint leaves out the keys that still hold these values.
+GITHUB_DEFAULTS = {"allowPush": False, "remote": "origin", "branchPrefix": "specloop-ci/", "startTimeoutSec": 300,
+                   "pollSec": 15, "onUnavailable": "pause"}
+QUALITY_MODES = ("local", "mixed", "github")
+GATE_PLACES = ("local", "github")
+UNAVAILABLE_ACTIONS = ("pause", "local")
 METRIC_KEYS = ("pattern", "json", "file", "min", "max")
 FORBID_KEYS = ("pattern", "glob", "message")
 GATE_STEPS = ("each", "last")
@@ -1747,7 +1756,62 @@ def _validate_gate_phases(where, phases, definitions):
     return errors
 
 
-def _validate_gate(where, gate, default_legacy, definitions):
+def _is_workflow_name(value):
+    return isinstance(value, str) and value.endswith((".yml", ".yaml")) and "/" not in value and "\\" not in value
+
+
+def _workflow_lookup(root, config):
+    """A test for whether a file is in .github/workflows/ at the top of the git work tree, or of the project when
+    there is no work tree. Git is asked at the first call only."""
+    tops: list = []
+
+    def exists(name):
+        if not tops:
+            ok, out = git(root, config, "rev-parse", "--show-toplevel")
+            tops.append(out if ok and out else root)
+        directory = os.path.join(tops[0], ".github", "workflows")
+        try:
+            # the listing, not only isfile: GitHub tells "CI.yml" from "ci.yml", Windows and macOS do not
+            return name in os.listdir(directory) and os.path.isfile(os.path.join(directory, name))
+        except OSError:
+            return False
+
+    return exists
+
+
+def _workflow_name_errors(key, value):
+    if value is None or _is_workflow_name(value):
+        return []
+    return ["%s must be the name of a .yml or .yaml file in .github/workflows/, without a path" % key]
+
+
+def _validate_gate_github(where, block, default_workflow, workflow_exists):
+    """Errors of a gate's `github` block."""
+    at = where + ".github"
+    if not isinstance(block, dict):
+        return ["%s must be an object" % at]
+    errors = ["%s has an unknown key %r" % (at, key) for key in block if key not in GATE_GITHUB_KEYS]
+    if "jobs" in block and not _string_list(block["jobs"]):
+        errors.append("%s.jobs must be a list of non-empty strings" % at)
+    if "logFrom" in block:
+        if not _non_empty_string(block["logFrom"]):
+            errors.append("%s.logFrom must be a non-empty string (a regular expression)" % at)
+        else:
+            reason = _regex_error(block["logFrom"])
+            if reason:
+                errors.append("%s.logFrom is not a valid regular expression: %s" % (at, reason))
+    own = block.get("workflow")
+    errors.extend(_workflow_name_errors(at + ".workflow", own))
+    name = default_workflow if own is None else own
+    if name is None:
+        errors.append("%s has no workflow: set it, or quality.github.workflow" % at)
+    elif _is_workflow_name(name) and not workflow_exists(name):
+        source = "quality.github.workflow" if own is None else at + ".workflow"
+        errors.append("%s uses the workflow %r (%s), which is not in .github/workflows/" % (where, name, source))
+    return errors
+
+
+def _validate_gate(where, gate, default_legacy, definitions, default_workflow, workflow_exists):
     """Errors of one gate, and whether it needs git ({changed_files} or forbid)."""
     if not isinstance(gate, dict):
         return ["%s must be an object" % where], False
@@ -1756,7 +1820,8 @@ def _validate_gate(where, gate, default_legacy, definitions):
     if not _non_empty_string(command):
         errors.append("%s.command is required and must be a non-empty string" % where)
     errors.extend(_validate_gate_phases(where, gate.get("phases", DEFAULT_GATE_PHASES), definitions))
-    for key, allowed in (("steps", GATE_STEPS), ("level", GATE_LEVELS), ("legacy", LEGACY_MODES)):
+    for key, allowed in (("steps", GATE_STEPS), ("level", GATE_LEVELS), ("legacy", LEGACY_MODES),
+                         ("runOn", GATE_PLACES)):
         if key in gate and gate[key] not in allowed:
             errors.append("%s.%s must be one of %s" % (where, key, ", ".join('"%s"' % a for a in allowed)))
     if "timeoutSec" in gate and not (_is_int(gate["timeoutSec"]) and gate["timeoutSec"] > 0):
@@ -1787,8 +1852,17 @@ def _validate_gate(where, gate, default_legacy, definitions):
         elif ("min" in metric) == ("max" in metric):
             errors.append('%s uses legacy "ratchet", so its metric needs exactly one of \'min\' (higher is '
                           'better) and \'max\' (lower is better)' % where)
-    needs_git = (isinstance(command, str) and any(p in command for p in CHANGED_FILES_PLACEHOLDERS)) or \
-        bool(gate.get("forbid"))
+    used = [p for p in CHANGED_FILES_PLACEHOLDERS if isinstance(command, str) and p in command]
+    github = gate.get("github")
+    if github is not None:
+        errors.extend(_validate_gate_github(where, github, default_workflow, workflow_exists))
+        if "metric" in gate:
+            errors.append("%s.metric cannot be used with a github block: it needs the local output" % where)
+        errors.extend("%s.command cannot use %s with a github block: it needs local files" % (where, p)
+                      for p in used)
+    elif gate.get("runOn") == "github":
+        errors.append('%s sets runOn "github", which needs a github block' % where)
+    needs_git = bool(used) or bool(gate.get("forbid"))
     return errors, needs_git
 
 
@@ -2005,16 +2079,52 @@ def _quality_key_errors(block):
         errors.append("quality.failFast must be true or false")
     if block.get("legacy", "baseline") not in LEGACY_MODES:
         errors.append("quality.legacy must be one of %s" % ", ".join('"%s"' % a for a in LEGACY_MODES))
+    if "mode" in block and block["mode"] not in QUALITY_MODES:
+        errors.append("quality.mode must be one of %s" % ", ".join('"%s"' % a for a in QUALITY_MODES))
+    if "github" in block:
+        errors.extend(_github_key_errors(block["github"]))
     return errors
 
 
-def _named_gate_errors(name, gate, block, definitions):
+def _is_branch_prefix(value):
+    """True when `value` followed by a branch slug is a valid git branch name (git check-ref-format)."""
+    if not _non_empty_string(value) or value.startswith(("-", "/")):
+        return False
+    if re.search(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//", value):
+        return False
+    return not any(part.startswith(".") or part.endswith(".lock") for part in (value + "x").split("/"))
+
+
+def _github_key_errors(github):
+    """Errors of the `quality.github` block."""
+    if not isinstance(github, dict):
+        return ["quality.github must be an object"]
+    errors = ["quality.github has an unknown key %r" % key for key in github if key not in QUALITY_GITHUB_KEYS]
+    if "allowPush" in github and not isinstance(github["allowPush"], bool):
+        errors.append("quality.github.allowPush must be true or false")
+    if "remote" in github and not (_non_empty_string(github["remote"]) and not github["remote"].startswith("-")):
+        errors.append("quality.github.remote must be the name of a git remote; it may not start with \"-\"")
+    if "branchPrefix" in github and not _is_branch_prefix(github["branchPrefix"]):
+        errors.append("quality.github.branchPrefix must be a non-empty string that can start a git branch name")
+    errors.extend(_workflow_name_errors("quality.github.workflow", github.get("workflow")))
+    for key in ("startTimeoutSec", "pollSec"):
+        if key in github and not (_is_int(github[key]) and github[key] > 0):
+            errors.append("quality.github.%s must be a positive integer" % key)
+    if "onUnavailable" in github and github["onUnavailable"] not in UNAVAILABLE_ACTIONS:
+        errors.append("quality.github.onUnavailable must be one of %s"
+                      % ", ".join('"%s"' % a for a in UNAVAILABLE_ACTIONS))
+    return errors
+
+
+def _named_gate_errors(name, gate, block, definitions, workflow_exists):
     """Errors of one gate including its name, and whether it needs git."""
     errors = []
     if not (isinstance(name, str) and GATE_NAME.fullmatch(name)):
         errors.append("gate name %r must match [A-Za-z0-9][A-Za-z0-9_-]* (it becomes a file name)" % name)
+    github = block.get("github")
+    default_workflow = github.get("workflow") if isinstance(github, dict) else None
     gate_errors, needs_git = _validate_gate("quality.gates.%s" % name, gate, block.get("legacy", "baseline"),
-                                            definitions)
+                                            definitions, default_workflow, workflow_exists)
     return errors + gate_errors, needs_git
 
 
@@ -2033,9 +2143,10 @@ def _validate_quality(root, config):
     if unreadable_quality(config):
         return errors + [unreadable_quality(config)]
     definitions = _phase_definitions(config)
+    workflow_exists = _workflow_lookup(root, config)
     git_users = []
     for name, gate in quality_gates(config).items():
-        gate_errors, needs_git = _named_gate_errors(name, gate, block, definitions)
+        gate_errors, needs_git = _named_gate_errors(name, gate, block, definitions, workflow_exists)
         errors.extend(gate_errors)
         if needs_git:
             git_users.append(name)
@@ -2052,9 +2163,10 @@ def gate_definition_errors(root, config, selected):
         block = quality_block(config)
         common = _quality_key_errors(block)
         definitions = _phase_definitions(config)
+        workflow_exists = _workflow_lookup(root, config)
         problems, git_users = collections.OrderedDict(), []
         for name, gate in selected:
-            errors, needs_git = _named_gate_errors(name, gate, block, definitions)
+            errors, needs_git = _named_gate_errors(name, gate, block, definitions, workflow_exists)
             if needs_git:
                 git_users.append(name)
             if common or errors:
@@ -2641,8 +2753,18 @@ def _without_nulls(value):
 
 def quality_block_fingerprint(config):
     """SHA-256 of the merged quality block with null values removed, so a gate set to null in config.local.json
-    and a gate that was never declared are the same."""
-    text = json.dumps(_without_nulls(quality_block(config)), sort_keys=True, default=str)
+    and a gate that was never declared are the same. `mode` is left out, as are the `github` keys that hold their
+    default, so a run keeps the fingerprint an older kit stored."""
+    block = _without_nulls(quality_block(config))
+    block.pop("mode", None)
+    github = block.get("github")
+    if isinstance(github, dict):
+        github = {k: v for k, v in github.items()
+                  if not (k in GITHUB_DEFAULTS and type(v) is type(GITHUB_DEFAULTS[k]) and v == GITHUB_DEFAULTS[k])}
+        block["github"] = github
+        if not github:
+            del block["github"]
+    text = json.dumps(block, sort_keys=True, default=str)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 

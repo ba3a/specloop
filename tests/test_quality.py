@@ -114,8 +114,11 @@ class DefaultsTest(QualityProject):
     def test_defaults_have_the_quality_block(self):
         with open(os.path.join(KIT, "defaults.json"), encoding="utf-8") as f:
             defaults = json.load(f)
-        self.assertEqual({"timeoutSec": 1800, "failFast": False, "legacy": "baseline", "gates": {}},
-                         defaults["quality"])
+        github = {"allowPush": False, "remote": "origin", "branchPrefix": "specloop-ci/", "startTimeoutSec": 300,
+                  "pollSec": 15, "onUnavailable": "pause"}
+        self.assertEqual({"timeoutSec": 1800, "failFast": False, "legacy": "baseline", "mode": "local",
+                          "github": github, "gates": {}}, defaults["quality"])
+        self.assertEqual(github, workflow.GITHUB_DEFAULTS)
 
     def test_default_block_is_valid(self):
         self.assertEqual([], self.errors())
@@ -340,6 +343,155 @@ class ForbidErrorsTest(QualityProject):
         self.assertError("forbid[0] has an unknown key 'files'", self.forbid({"pattern": "x", "files": []}))
 
 
+class GithubProject(QualityProject):
+
+    def setUp(self):
+        super().setUp()
+        self.add_workflow("ci.yml")
+
+    def add_workflow(self, name, root=None):
+        directory = os.path.join(root or self.root, ".github", "workflows")
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, name), "w") as f:
+            f.write("on: push\n")
+
+    def gate(self, github=None, **keys):
+        return {"g": dict({"command": "exit 0", "runOn": "github",
+                           "github": {"workflow": "ci.yml"} if github is None else github}, **keys)}
+
+
+class GithubErrorsTest(GithubProject):
+
+    def test_valid_settings(self):
+        self.add_workflow("other.yaml")
+        self.assertEqual([], self.errors(self.gate(github={"workflow": "other.yaml", "jobs": ["test (*)"],
+                                                           "logFrom": "failing tests:"})))
+        for mode in ("local", "mixed", "github"):
+            self.assertEqual([], self.errors(self.gate(github={}), mode=mode, github={
+                "workflow": "ci.yml", "allowPush": True, "remote": "up", "branchPrefix": "me/ci-",
+                "startTimeoutSec": 1, "pollSec": 1, "onUnavailable": "local"}))
+
+    def test_github_null_on_a_gate_means_no_block(self):
+        gates = {"g": {"command": "x {changed_files}", "github": None, "runOn": "local"}}
+        self.git_init()
+        self.assertEqual([], self.errors(gates))
+
+    def test_unknown_values(self):
+        self.assertError("quality.mode", {}, mode="remote")
+        self.assertError("quality.gates.g.runOn", self.gate(runOn="ci"))
+        self.assertError("quality.github.onUnavailable", {}, github={"onUnavailable": "skip"})
+
+    def test_run_on_github_needs_a_block(self):
+        for gate in ({}, {"github": None}):
+            self.assertError('runOn "github", which needs a github block',
+                             {"g": dict({"command": "exit 0", "runOn": "github"}, **gate)})
+
+    def test_workflow_is_required(self):
+        self.assertError("quality.gates.g.github has no workflow", self.gate(github={}))
+
+    def test_workflow_must_be_a_plain_yaml_file_name(self):
+        for value in ("", "ci", "ci.json", "a/ci.yml", "a\\ci.yml", "../ci.yml", 1):
+            self.assertError("quality.gates.g.github.workflow", self.gate(github={"workflow": value}))
+            self.assertError("quality.github.workflow", {}, github={"workflow": value})
+
+    def test_workflow_must_exist(self):
+        for value in ("missing.yml", "CI.yml"):
+            self.assertError("not in .github/workflows/", self.gate(github={"workflow": value}))
+            self.assertError("not in .github/workflows/", self.gate(github={}), github={"workflow": value})
+
+    def test_workflow_is_looked_up_at_the_top_of_the_work_tree(self):
+        self.git_init()
+        self.add_workflow("top.yml")
+        project = os.path.join(self.root, "sub")
+        os.makedirs(project)
+        self.set_gates(self.gate(github={"workflow": "top.yml"}))
+        config = self.config()
+        self.assertEqual([], workflow.validate_quality(project, config))
+
+    def test_work_tree_is_not_looked_up_without_a_github_block(self):
+        with mock.patch.object(workflow, "git") as git:
+            self.assertEqual([], self.errors({"g": {"command": "exit 0"}}))
+        git.assert_not_called()
+
+    def test_jobs_and_log_from(self):
+        for value in ("test", [1], [""], None):
+            self.assertError("quality.gates.g.github.jobs", self.gate(github={"workflow": "ci.yml", "jobs": value}))
+        for value in ("(", "", 1):
+            self.assertError("quality.gates.g.github.logFrom",
+                             self.gate(github={"workflow": "ci.yml", "logFrom": value}))
+
+    def test_unknown_keys_and_wrong_types(self):
+        self.assertError("quality.gates.g.github has an unknown key 'job'",
+                         self.gate(github={"workflow": "ci.yml", "job": []}))
+        self.assertError("quality.gates.g.github must be an object", self.gate(github="ci.yml"))
+        self.assertError("quality.github has an unknown key 'poll'", {}, github={"poll": 1})
+        self.assertError("quality.github must be an object", {}, github=["x"])
+        self.assertError("quality.github.allowPush", {}, github={"allowPush": "yes"})
+
+    def test_positive_integers(self):
+        for key in ("startTimeoutSec", "pollSec"):
+            for value in (0, -1, 1.5, "1", True, None):
+                self.assertError("quality.github.%s" % key, {}, github={key: value})
+
+    def test_remote(self):
+        for value in ("", "-o", "--upload-pack=x", 1):
+            self.assertError("quality.github.remote", {}, github={"remote": value})
+
+    def test_branch_prefix(self):
+        for value in ("", "-x/", "/x", "a b/", "a..b/", "a//b", "a~", "a^", "a:", "a?", "a*", "a[", "a\\b",
+                      "a@{", ".a/", "a/.", "a.lock/", "a\n", 1):
+            self.assertError("quality.github.branchPrefix", {}, github={"branchPrefix": value})
+        for value in ("ci-", "a/b/", "a.", "x.lock"):
+            self.assertEqual([], self.errors({}, github={"branchPrefix": value}), value)
+
+    def test_output_based_features_are_refused_on_a_github_gate(self):
+        self.git_init()
+        self.assertError("quality.gates.g.metric cannot be used",
+                         self.gate(metric={"json": "a", "min": 1}))
+        for placeholder in ("{changed_files}", "{changed_files_file}"):
+            self.assertError("cannot use %s" % placeholder, self.gate(command="lint " + placeholder))
+
+    def test_command_is_still_required(self):
+        self.assertError("quality.gates.g.command is required", {"g": {"runOn": "github", "github": {}}},
+                         github={"workflow": "ci.yml"})
+
+    def test_several_problems_are_reported_together(self):
+        errors = self.errors(self.gate(github={"workflow": "no.yml", "jobs": 1}, runOn="x"), mode="y",
+                             github={"pollSec": 0})
+        for fragment in ("quality.mode", "pollSec", "runOn", "jobs", "no.yml"):
+            self.assertTrue(any(fragment in e for e in errors), "%r not in %r" % (fragment, errors))
+
+    def test_the_stop_hook_check_sees_the_errors(self):
+        self.set_gates(self.gate(github={}), mode="x")
+        config = self.config()
+        problems = workflow.gate_definition_errors(self.root, config, workflow.quality_gates(config).items())
+        self.assertTrue(any("quality.mode" in e for e in problems["g"]), problems)
+        self.assertTrue(any("has no workflow" in e for e in problems["g"]), problems)
+
+
+class GithubFingerprintTest(GithubProject):
+
+    def fingerprint(self, gates=None, **quality):
+        self.set_gates(gates or self.gate(), **quality)
+        return workflow.quality_block_fingerprint(self.config())
+
+    def test_mode_and_default_values_do_not_count(self):
+        gates = {"g": {"command": "exit 0"}}
+        old = {"timeoutSec": 1800, "failFast": False, "legacy": "baseline", "gates": gates}
+        expected = hashlib.sha256(json.dumps(old, sort_keys=True).encode("utf-8")).hexdigest()
+        self.assertEqual(expected, self.fingerprint(gates))
+        self.assertEqual(expected, self.fingerprint(gates, mode="github", github=dict(workflow.GITHUB_DEFAULTS)))
+
+    def test_other_new_keys_count(self):
+        base = self.fingerprint()
+        for gates, quality in ((self.gate(github={"workflow": "ci.yml", "jobs": ["a"]}), {}),
+                               (self.gate(runOn="local"), {}),
+                               (None, {"github": {"remote": "up"}}),
+                               (None, {"github": {"allowPush": True}}),
+                               (None, {"github": {"workflow": "ci.yml"}})):
+            self.assertNotEqual(base, self.fingerprint(gates, **quality), (gates, quality))
+
+
 class GitRequirementTest(QualityProject):
 
     def test_changed_files_outside_git(self):
@@ -371,6 +523,11 @@ class NeverRaisesTest(QualityProject):
                 shapes.append({"quality": {"gates": {"g": {"command": "exit 0", key: value}}}})
             for key in workflow.METRIC_KEYS:
                 shapes.append({"quality": {"gates": {"g": {"command": "x", "metric": {"json": "a", key: value}}}}})
+            shapes.append({"quality": {"mode": value, "github": value}})
+            for key in workflow.QUALITY_GITHUB_KEYS:
+                shapes.append({"quality": {"github": {key: value}, "gates": {"g": {"command": "x", "github": {}}}}})
+            for key in workflow.GATE_GITHUB_KEYS:
+                shapes.append({"quality": {"gates": {"g": {"command": "x", "github": {key: value}}}}})
             for key in workflow.FORBID_KEYS:
                 shapes.append({"quality": {"gates": {"g": {"command": "x", "forbid": [{"pattern": "a", key: value}]}}}})
             shapes.append({"quality": {"gates": {"g": {"command": "x", "legacy": "ratchet", "metric": value}}}})
@@ -2765,7 +2922,9 @@ class ProtectionTest(GateProject):
         self.configure({"lint": self.protecting()})
         workflow.cmd_init(self.root, "spec.md")
         workflow.cmd_go(self.root)
-        text = json.dumps(self.config()["quality"], sort_keys=True)
+        block = self.config()["quality"]
+        del block["mode"], block["github"]  # left out while they hold their defaults
+        text = json.dumps(block, sort_keys=True)
         self.assertEqual(self.sha(text), self.fingerprints()["quality"])
 
     def test_a_gate_set_to_null_does_not_change_the_block_fingerprint(self):

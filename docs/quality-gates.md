@@ -23,6 +23,8 @@ A quality gate is a named command, such as a linter, the test suite or a coverag
 | `quality.failFast` | `false` | `false` runs every gate, so all failures are reported at once. `true` stops at the first failing `block` gate. |
 | `quality.legacy` | `"baseline"` | How existing problems are treated, for gates that do not set `legacy` themselves: `"baseline"` or `"ratchet"`. |
 | `quality.gates` | `{}` | The gates, by name, in the order they run. |
+| `quality.mode` | `"local"` | Where gates run; see [GitHub gates](github-gates.md#configuration). |
+| `quality.github` | see [GitHub gates](github-gates.md#configuration) | Settings for gates that run on GitHub Actions. |
 
 Gate names match `[A-Za-z0-9][A-Za-z0-9_-]*`, because they become file names.
 
@@ -42,6 +44,8 @@ Gate names match `[A-Za-z0-9][A-Za-z0-9_-]*`, because they become file names.
 | `changedGlob` | none | List of `fnmatch` patterns that narrow `{changed_files}` and `{changed_files_file}`; see [Changed files](#changed-files). |
 | `protect` | `[]` | Project-relative files and directories the run may not change, for example `["detekt.yml", "config/detekt/"]`; see [Protected files](#protected-files). |
 | `forbid` | `[]` | Patterns that new lines may not match: strings, or objects with `pattern`, `glob` and `message`; see [Forbidden patterns](#forbidden-patterns). |
+| `runOn` | `"local"` | `"local"` or `"github"`: where the gate runs in mode `mixed`; see [GitHub gates](github-gates.md). |
+| `github` | none | The gate's GitHub Actions settings; see [GitHub gates](github-gates.md#gate-keys). |
 
 ## Running gates
 
@@ -310,7 +314,7 @@ Change the block before a run starts. While a run is active, a change to the mer
 
 ## Validation
 
-`/sl-go` checks the merged `quality` block before it starts or resumes a run. It reports every problem it finds and changes nothing until they are fixed. The Stop hook checks the gates it runs again and treats an invalid one as [broken](#broken-gates). The problems are: an unknown key or a wrong type, an unknown `steps`, `level` or `legacy` value, an invalid gate name or regular expression, a phase in `phases` that does not exist or sets `allowEdits`, and a project that is not a git work tree while a gate uses `{changed_files}`, `{changed_files_file}` or `forbid`.
+`/sl-go` checks the merged `quality` block before it starts or resumes a run. It reports every problem it finds and changes nothing until they are fixed. The Stop hook checks the gates it runs again and treats an invalid one as [broken](#broken-gates). The problems are: an unknown key or a wrong type, an unknown `steps`, `level` or `legacy` value, an invalid gate name or regular expression, a phase in `phases` that does not exist or sets `allowEdits`, and a project that is not a git work tree while a gate uses `{changed_files}`, `{changed_files_file}` or `forbid`. The settings of [GitHub gates](github-gates.md#validation) have their own rules.
 
 ## What the agent and the reviewer see
 
@@ -372,6 +376,7 @@ The harness cannot be switched on from inside the run that builds it: `config.js
 
 ## See also
 
+- [GitHub gates](github-gates.md): the keys for gates that run on GitHub Actions.
 - [Configuration](configuration.md): the configuration files, their layering and `checkTimeoutSec`.
 - [Phases](phases.md): the phase graph and the `check` that runs before the gates.
 - [Feature mode](feature-mode.md): the step cycle that runs the gates before review.
