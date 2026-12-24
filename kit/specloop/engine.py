@@ -4048,6 +4048,65 @@ def gh_annotations(root, repository, job, timeout):
     return [a["message"] for a in value or [] if isinstance(a, dict) and _non_empty_string(a.get("message"))]
 
 
+# --- Results of a workflow run ----------------------------------------------------
+# Pure functions on a run and its jobs, as gh_run and gh_jobs return them. `patterns` is a gate's github.jobs, or None.
+
+# outcome: "undecided", "pass", "fail" or "none" (no result, `reason` says why). `failed` holds the failed jobs, and
+# `not_started` the jobs that never ran, so that the caller can add their annotations.
+Decision = collections.namedtuple("Decision", "outcome failed not_started reason")
+
+
+def matching_jobs(jobs, patterns):
+    """The jobs that count for a gate."""
+    if patterns is None:
+        return list(jobs)
+    return [job for job in jobs if any(fnmatch.fnmatchcase(str(job.get("name")), p) for p in patterns)]
+
+
+def _never_started(job):
+    """A failed job without steps and without a runner did not run, for example because the quota is used up."""
+    return (job.get("conclusion") == "failure" and not job.get("steps")
+            and not job.get("runner_id") and not job.get("runner_name"))
+
+
+def decide_gate(run, jobs, patterns):
+    """The Decision of a gate from a run and its jobs."""
+    matched = matching_jobs(jobs, patterns)
+    # GitHub can list a job late, so before the run is complete each pattern must have a job
+    listed = run.get("status") == "completed" or (
+        bool(patterns) and all(matching_jobs(jobs, [p]) for p in patterns))
+    if not listed or any(job.get("status") != "completed" for job in matched):
+        return Decision("undecided", [], [], None)
+    ran = [job for job in matched if job.get("conclusion") != "skipped"]
+    not_started = [job for job in ran if _never_started(job)]
+    failed = [job for job in ran if job.get("conclusion") == "failure" and job not in not_started]
+    if failed:
+        return Decision("fail", failed, not_started, None)
+    if not ran:
+        wanted = "any job" if patterns is None else ", ".join(patterns)
+        problem = "all jobs that match %s were skipped" if matched else "no job matches %s"
+        reason = "%s; jobs of the run: %s; conclusion of the run: %s" % (
+            problem % wanted, ", ".join(str(job.get("name")) for job in jobs) or "none",
+            run.get("conclusion") or "none yet")
+        return Decision("none", [], [], reason)
+    other = ["%s (%s)" % (job.get("name"), "did not start" if job in not_started else job.get("conclusion"))
+             for job in ran if job.get("conclusion") != "success"]
+    if other:
+        return Decision("none", [], not_started, "jobs without a result: " + ", ".join(other))
+    return Decision("pass", [], [], None)
+
+
+def choose_run(candidates, patterns):
+    """The run that a gate can use instead of a new one, or None. `candidates` are (run, jobs) pairs of one commit,
+    newest first. The jobs of the gate must be in progress or passed, whatever the conclusion of the run."""
+    for run, jobs in candidates:
+        bad = any(job.get("status") == "completed" and job.get("conclusion") not in ("success", "skipped")
+                  for job in matching_jobs(jobs, patterns))
+        if not bad and decide_gate(run, jobs, patterns).outcome in ("undecided", "pass"):
+            return run
+    return None
+
+
 def commit_step(root, config, state):
     """Stage and commit the current step. Return ('committed', sha), ('empty', None) or ('failed', output)."""
     ok, top = git(root, config, "rev-parse", "--show-toplevel")

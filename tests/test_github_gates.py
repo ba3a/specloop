@@ -938,5 +938,134 @@ class OldGhJobLogTest(ApiTest):
                          + self.sent("actions/jobs/5/logs"), self.fake.calls())
 
 
+def job(name, conclusion="success", **keys):
+    """A job as GitHub lists it. A conclusion of None means that it is not complete."""
+    return dict({"name": name, "status": "in_progress" if conclusion is None else "completed",
+                 "conclusion": conclusion, "steps": [{"name": "Set up job"}], "runner_id": 7,
+                 "runner_name": "runner-7"}, **keys)
+
+
+def run(conclusion=None, **keys):
+    return dict({"status": "in_progress" if conclusion is None else "completed", "conclusion": conclusion}, **keys)
+
+
+NOT_STARTED = {"steps": [], "runner_id": 0, "runner_name": ""}
+
+
+class MatchingJobsTest(unittest.TestCase):
+
+    def names(self, patterns):
+        jobs = [job("test (ubuntu)"), job("test (windows)"), job("Lint")]
+        return [j["name"] for j in workflow.matching_jobs(jobs, patterns)]
+
+    def test_patterns_are_case_sensitive_globs(self):
+        self.assertEqual(["test (ubuntu)", "test (windows)"], self.names(["test (*)"]))
+        self.assertEqual(["Lint"], self.names(["Lint", "lint"]))
+        self.assertEqual([], self.names(["lint"]))
+
+    def test_without_the_key_all_jobs_match(self):
+        self.assertEqual(3, len(self.names(None)))
+
+
+class DecisionTest(unittest.TestCase):
+
+    def decide(self, *jobs, patterns=None, conclusion="success"):
+        return workflow.decide_gate(run(conclusion), list(jobs), patterns)
+
+    def test_every_job_that_ran_succeeded(self):
+        self.assertEqual("pass", self.decide(job("a"), job("b", "skipped")).outcome)
+
+    def test_any_failure_fails(self):
+        failed = job("b", "failure")
+        decision = self.decide(job("a", "cancelled"), failed, job("c"), job("d", "failure", **NOT_STARTED))
+        self.assertEqual(("fail", [failed]), (decision.outcome, decision.failed))
+
+    def test_a_failure_without_steps_on_a_runner_is_a_failure(self):
+        for keys in ({"steps": []}, {"runner_id": 0, "runner_name": ""}):
+            self.assertEqual("fail", self.decide(job("a", "failure", **keys)).outcome, keys)
+
+    def test_other_conclusions_give_no_result(self):
+        for conclusion in ("cancelled", "timed_out", "startup_failure", "action_required", "stale", "neutral",
+                           "something_new"):
+            decision = self.decide(job("a"), job("b", conclusion))
+            self.assertEqual(("none", []), (decision.outcome, decision.failed), conclusion)
+            self.assertIn("b (%s)" % conclusion, decision.reason)
+
+    def test_no_job_matches(self):
+        decision = self.decide(job("build"), job("lint"), patterns=["test*", "e2e"], conclusion="cancelled")
+        self.assertEqual("none", decision.outcome)
+        for part in ("test*", "e2e", "build", "lint", "cancelled"):
+            self.assertIn(part, decision.reason)
+
+    def test_a_run_without_jobs(self):
+        self.assertEqual("none", self.decide(conclusion="startup_failure").outcome)
+
+    def test_only_skipped_jobs(self):
+        decision = self.decide(job("test", "skipped"), job("lint"), patterns=["test"])
+        self.assertEqual("none", decision.outcome)
+        for part in ("skipped", "test", "lint", "success"):
+            self.assertIn(part, decision.reason)
+
+    def test_a_job_that_never_started_is_no_result(self):
+        for keys in (NOT_STARTED, {"steps": [], "runner_id": None, "runner_name": None}):
+            stuck = job("a", "failure", **keys)
+            decision = self.decide(stuck, job("b"))
+            self.assertEqual(("none", [], [stuck]), (decision.outcome, decision.failed, decision.not_started))
+            self.assertIn("a (did not start)", decision.reason)
+
+    def test_one_run_gives_two_gates_different_results(self):
+        jobs = (job("linux"), job("windows", "failure"))
+        self.assertEqual("pass", self.decide(*jobs, patterns=["linux"]).outcome)
+        self.assertEqual("fail", self.decide(*jobs, patterns=["windows"]).outcome)
+
+    def test_without_jobs_only_a_complete_run_decides(self):
+        self.assertEqual("undecided", self.decide(job("a"), conclusion=None).outcome)
+        self.assertEqual("undecided", self.decide(job("a", "failure"), conclusion=None).outcome)
+        self.assertEqual("undecided", self.decide(conclusion=None).outcome)
+
+    def test_when_all_patterns_match_the_gate_is_decided_early(self):
+        jobs = (job("linux"), job("windows", None))
+        self.assertEqual("pass", self.decide(*jobs, patterns=["lin*"], conclusion=None).outcome)
+        for patterns in (["lin*", "mac"], ["*"], []):
+            self.assertEqual("undecided", self.decide(*jobs, patterns=patterns, conclusion=None).outcome, patterns)
+
+    def test_an_incomplete_job_is_undecided_in_a_complete_run(self):
+        self.assertEqual("undecided", self.decide(job("a", "failure"), job("b", None)).outcome)
+
+
+class ChooseRunTest(unittest.TestCase):
+
+    def choose(self, patterns, *candidates):
+        chosen = workflow.choose_run(candidates, patterns)
+        return chosen and chosen["id"]
+
+    def test_a_partly_cancelled_run(self):
+        candidate = (run("cancelled", id=1), [job("linux"), job("windows", "cancelled")])
+        self.assertEqual(1, self.choose(["linux"], candidate))
+        self.assertIsNone(self.choose(["windows"], candidate))
+        self.assertIsNone(self.choose(None, candidate))
+
+    def test_the_newest_usable_run(self):
+        newest = (run("failure", id=3), [job("a", "failure")])
+        older = (run("success", id=2), [job("a")])
+        oldest = (run("success", id=1), [job("a")])
+        self.assertEqual(2, self.choose(None, newest, older, oldest))
+
+    def test_a_run_in_progress(self):
+        for jobs in ([], [job("a", None)], [job("a"), job("b", None)]):
+            self.assertEqual(1, self.choose(None, (run(id=1), jobs)), jobs)
+        # a job listed late is not missing yet
+        self.assertEqual(1, self.choose(["a"], (run(id=1), [job("b")])))
+
+    def test_failed_or_cancelled_jobs_need_a_new_run_before_the_run_is_complete(self):
+        for conclusion in ("failure", "cancelled"):
+            self.assertIsNone(self.choose(None, (run(id=1), [job("a", conclusion), job("b", None)])), conclusion)
+
+    def test_missing_jobs_need_a_new_run(self):
+        self.assertIsNone(self.choose(["a"], (run("success", id=1), [job("b")])))
+        self.assertIsNone(self.choose(["a"], (run("success", id=1), [job("a", "skipped")])))
+        self.assertIsNone(self.choose(None))
+
+
 if __name__ == "__main__":
     unittest.main()
