@@ -65,3 +65,4 @@ If specloop is busy (another process holds `state.lock`), a command prints one l
 - [Updates](updates.md): the forms of `/sl-update`.
 - [Configuration](configuration.md): `commandPrefix`.
 - [Quality gates](quality-gates.md): what `/sl-quality` lists, runs and accepts.
+- [GitHub gates](github-gates.md): `/sl-quality mode` and runs on GitHub.

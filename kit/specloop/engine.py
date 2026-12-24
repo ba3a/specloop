@@ -4728,7 +4728,7 @@ def completion_message(config, state):
     lines = ["%s %s" % (s["commit"][:7] if s.get("commit") else "(empty)", s["title"])
              for s in state["approvedSteps"]["steps"]]
     return ("All %d steps are finished on branch %s:\n%s\n\nReview the branch (git log --oneline %s..%s) "
-            "and open a pull request when it is ready; specloop never pushes." % (
+            "and open a pull request when it is ready; specloop does not push this branch." % (
                 len(lines), state.get("branch"), "\n".join("  " + ln for ln in lines),
                 (state.get("baseRef") or "")[:7], state.get("branch")))
 

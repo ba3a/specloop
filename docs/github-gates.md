@@ -4,6 +4,77 @@
 
 A [quality gate](quality-gates.md) can be set to run on GitHub Actions instead of on your machine. The Stop hook pushes a snapshot of your work to a temporary branch, waits for the workflow and reads the results, while the other gates run locally. A [manual run](#manual-runs) does the same outside the workflow.
 
+specloop pushes only when you [consent](#consent) and a gate goes to GitHub, and then only to a [temporary branch](#temporary-branch).
+
+## Setup
+
+You need:
+
+- the [GitHub CLI](https://cli.github.com) `gh` on `PATH`, signed in (`gh auth login`);
+- a git remote that accepts a push without a password prompt;
+- GitHub Actions enabled in the repository.
+
+### 1. Add a workflow
+
+Add a workflow that runs only for the temporary branches, for example `.github/workflows/specloop.yml`:
+
+```yaml
+name: specloop
+on:
+  push:
+    branches:
+      - 'specloop-ci/**'
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm test
+```
+
+The jobs are `test (ubuntu-latest)` and `test (windows-latest)`. `fail-fast: false` stops a failure on one system from cancelling the other job, which would leave its gate without a result. If you change `quality.github.branchPrefix`, change the pattern too.
+
+### 2. Exclude the prefix from your normal CI
+
+A push starts every workflow whose trigger matches. A workflow with a bare `on: push` also runs for each snapshot. Exclude the prefix:
+
+```yaml
+on:
+  push:
+    branches-ignore:
+      - 'specloop-ci/**'
+    tags:
+      - '**'
+```
+
+Keep the `tags` lines only if the workflow must still run for tags: with a branch filter alone it does not. When the trigger already has a `branches` list that does not match the prefix, change nothing. When the list does match, add `'!specloop-ci/**'` as its last entry.
+
+Commit both files.
+
+### 3. Configure the gates
+
+Write the [configuration](#configuration) by hand, or use the guided setup. [`/sl-quality init`](quality-gates.md#presets-and-guided-setup) lists the files in `.github/workflows/`, with no network call. The guided setup then:
+
+- offers a GitHub gate only when one of these workflows runs the project's test command, and checks that it has a `push` trigger for the branch prefix;
+- creates or changes no workflow file unless you ask;
+- says whether the repository is public;
+- asks whether to allow pushes, and writes `allowPush` only after a yes, only to `config.local.json`;
+- asks separately whether to set `quality.mode` to `"mixed"`, because a GitHub gate runs locally in the default mode.
+
+### 4. Try it
+
+Run `/sl-quality run --github` before you start a feature. The first GitHub run can show failures that are older than your work: another machine lacks your git identity, runs tests that your system skips, or prints different output. Fix these first, so that a run does not have to.
+
 ## Configuration
 
 Put the shared settings in `config.json`:
@@ -12,7 +83,7 @@ Put the shared settings in `config.json`:
 {
   "quality": {
     "mode": "mixed",
-    "github": { "workflow": "ci.yml" },
+    "github": { "workflow": "specloop.yml" },
     "gates": {
       "types": { "command": "npm run typecheck" },
       "tests": {
@@ -56,17 +127,26 @@ Each person who agrees to push sets this in `config.local.json`:
 | `github.jobs` | all jobs | Glob patterns of the job names that count. |
 | `github.logFrom` | none | A regular expression; the reported log starts at its first match. |
 
-## Setup
+## Example: Linux on every step, Windows at the end
 
-[`/sl-quality init`](quality-gates.md#presets-and-guided-setup) lists the files in `.github/workflows/`, with no network call. The guided setup then:
+With the workflow above, in [feature mode](feature-mode.md):
 
-- offers a GitHub gate only when one of these workflows runs the project's test command, and checks that it has a `push` trigger for the branch prefix;
-- creates or changes no workflow file unless you ask;
-- says whether the repository is public;
-- asks whether to allow pushes, and writes `allowPush` only after a yes, only to `config.local.json`;
-- asks separately whether to set `quality.mode` to `"mixed"`, because a GitHub gate runs locally in the default mode.
+```json
+{
+  "quality": {
+    "mode": "mixed",
+    "github": { "workflow": "specloop.yml" },
+    "gates": {
+      "linux": { "command": "npm test", "runOn": "github", "github": { "jobs": ["test (ubuntu-latest)"] } },
+      "windows": { "command": "npm test", "runOn": "github", "steps": "last", "github": { "jobs": ["test (windows-latest)"] } }
+    }
+  }
+}
+```
 
-### Duplicate check
+On all steps but the last, only `linux` is needed, so the engine cancels the run, and with it the Windows job, as soon as the Linux job is complete.
+
+## Duplicate check
 
 A phase `check` always runs locally. When the check of `implement` is the same command (spaces aside) as a gate of `implement` that runs on GitHub in the effective mode, `/sl-quality` warns once, names those gates and shows the setting:
 
@@ -99,7 +179,7 @@ You can also ask Claude in words: in the chat that owns the run, Claude runs `sh
 
 ## Consent
 
-A snapshot contains unfinished work and unmerged commits, and is public in a public repository. So consent is personal: `quality.github.allowPush` counts only in `config.local.json`. `true` in `config.json` gives no consent.
+A snapshot contains unfinished work and unmerged commits, and is public in a public repository. **Deleting the temporary branch does not reliably remove a snapshot:** the commit can stay readable by its id, and the workflow run and its logs stay. So consent is personal: `quality.github.allowPush` counts only in `config.local.json`. `true` in `config.json` gives no consent.
 
 When the mode sends a gate to GitHub, `/sl-go` refuses to start, `/sl-quality mode` refuses the change and `/sl-quality` lists an error, one for each of these problems:
 
@@ -109,6 +189,10 @@ When the mode sends a gate to GitHub, `/sl-go` refuses to start, `/sl-quality mo
 - `quality.github.remote` is not a configured remote.
 
 The Stop hook checks the consent and the work tree again, and a gate that lacks one of them is [broken](quality-gates.md#broken-gates).
+
+## Cost
+
+Runs in a private repository use up the included GitHub Actions usage of its owner, and can be billed beyond it. See [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions).
 
 ## Snapshot
 
@@ -163,8 +247,6 @@ A gate on GitHub needs everything in [Consent](#consent). Otherwise the command 
 
 A manual run reads `preexistingUntracked`, `baseRef`, `branch` and the ratchet baseline from `state.json`, and writes nothing to it. It reuses no earlier pass, but it uses an existing run of the same snapshot. `failFast` does not apply. `onUnavailable` does. The logs go to `run/quality-manual/`, and each result line names the place and the address of the run.
 
-`/sl-quality run --github` shows before a feature whether the gates pass on GitHub.
-
 ## Results
 
 | Matching jobs | Gate result |
@@ -195,6 +277,27 @@ In a failure message, the failed jobs of a GitHub gate share that gate's part of
 - `"local"`: the gate runs its `command` here after the waiting, in the time that is left. **It can start a very slow run without asking.** The result counts. The record has `ranOn` `"local"` and `githubReason`, and the log starts with that reason. If no time is left, or the command is broken, the gate is broken and the reason names both causes. A pass is reused only as a local pass, so the next Stop in a GitHub mode tries GitHub again.
 
 A missing consent, a project that is not a git work tree and a refused `branchPrefix` make the gate broken with both values.
+
+## Troubleshooting
+
+`run/quality/<gate>.log` and the reason of a broken gate name the cause. After a fix, `/sl-go` retries the gate.
+
+**A run never starts.** The reason says that GitHub listed no run of the workflow. Check that:
+
+- the workflow in your working tree has a `push` trigger that matches `<branchPrefix>**`;
+- no `paths` or `paths-ignore` filter skips the change;
+- the workflow file is tracked or new, not a file that was untracked before the run;
+- GitHub Actions is enabled in the repository.
+
+**Not signed in.** The reason says that the runs cannot be listed, with the message of `gh`. Run `gh auth login` (add `--hostname` for GitHub Enterprise) and check with `gh auth status`. The push uses the credentials of git, not of `gh`. git never prompts, so store them in a credential helper or use an SSH key.
+
+**A branch is left over.** A killed session or hook leaves the temporary branch and its run. The next Stop that sends a gate to GitHub from the same branch uses or replaces it, then deletes it. To delete it yourself, delete `specloop-ci/<name>` on the GitHub branches page or with git in your own terminal. [The guard](guard-rails.md#blocked-commands-in-both-modes) stops Claude from doing it during a run.
+
+**A `pre-push` hook runs.** It runs for the push of a snapshot and for the deletion of the branch. If it fails, the push gives no result; if it is slow, it uses the time budget. Let the hook skip remote refs that start with `refs/heads/specloop-ci/`.
+
+**Jobs with `needs`.** GitHub can list such a job only after the jobs that it needs are done. Give each job that must count its own pattern in `jobs`: a single pattern that matches both an early and a later job can decide the gate before the later one is listed. Include the needed job too. When it fails, the gate then fails; without it, the skipped jobs give no result.
+
+**It passes here and fails on GitHub.** Look for a missing git identity, tests that your system skips, output that differs per platform, a shallow checkout (`fetch-depth: 0` gets the history) or a file that is [left out of the snapshot](#snapshot).
 
 ## Validation
 

@@ -161,7 +161,8 @@ new one through a link sent by email.
 - **🧪 Quality gates.** Your linter, type checker, tests and coverage as named gates, with optional thresholds such as "coverage ≥ 80". `/sl-quality init` sets them up from presets for Kotlin, Java, Python, Node, Go and Rust.
 - **🛡️ No gaming the gates.** Tool configs are fingerprinted, and new `# noqa` or `@Suppress` lines fail the gate. Only you can accept an exception, with `/sl-quality accept`.
 - **📉 Legacy code welcome.** A ratchet gate passes when a number is no worse than before the run. Old warnings don't block new work.
-- **🔒 Never pushes.** `git push` and PR creation are blocked until the work is done. Opening the PR stays your call.
+- **🔒 Pushes only if you ask.** Claude's `git push` and PR creation are blocked until the work is done. specloop itself pushes only when you turn GitHub gates on, and then only to a temporary branch. Opening the PR stays your call.
+- **☁️ Slow test suite?** Run quality gates on GitHub Actions while the others run on your machine.
 - **🎚️ Right model per phase.** Named tiers (`light`, `standard`, `heavy`) pick the model and effort of each delegated phase, with a strong reviewer. A run that stalls or keeps getting rejected moves up to the next tier by itself.
 - **🧾 One commit per step.** Feature mode leaves a clean branch: one reviewed, tested commit per planned step. Easy to read, easy to revert.
 - **🛑 Can't run away.** After 15 blocked stops the run stalls and waits for you. A crash in specloop never breaks your session.
@@ -243,11 +244,11 @@ git clone https://github.com/ba3a/specloop.git ~/tools/specloop
 
 ### Does it cost extra?
 
-No. specloop is hooks and slash commands running inside your normal Claude Code session, so it uses your existing subscription. There is no separate service and no API key.
+No. specloop is hooks and slash commands running inside your normal Claude Code session, so it uses your existing subscription. There is no separate service and no API key. GitHub gates, if you turn them on, use your GitHub Actions usage in a private repository.
 
 ### Will it push to my repo or open PRs?
 
-Never. Pushing and PR commands are blocked while a run is active, and specloop itself never pushes. You review the branch and open the PR yourself.
+It opens no PRs. Claude's push and PR commands are blocked while a run is active. specloop itself pushes only when you turn GitHub gates on, and then only to a temporary branch that it deletes afterwards. In a public repository that snapshot is public, and deleting the branch does not reliably remove it. You review the branch and open the PR yourself.
 
 ### What if it gets stuck in a loop?
 

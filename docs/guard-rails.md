@@ -12,6 +12,8 @@ While a run is active, Bash commands that contain any entry of `blockedCommandsU
 |-----|---------|---------|
 | `blockedCommandsUntilDone` | `git push`, `gh pr create`, `gh pr merge` | Bash commands denied while a run is active, in both modes. |
 
+[GitHub gates](github-gates.md) do not change this guard: Claude's own `git push` stays denied. The engine pushes the snapshot itself, in the Stop hook or a [manual run](github-gates.md#manual-runs).
+
 ## Edit restrictions per phase
 
 A phase with an `allowEdits` list of path prefixes allows edits only under those paths; without it all edits are allowed (see [Phases](phases.md#the-phase-graph)). In the shipped graph `plan` and `review` may edit only `.claude/specloop/run/`. PreToolUse also stops Claude from editing specloop's own state.

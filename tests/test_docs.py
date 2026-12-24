@@ -1,9 +1,11 @@
 import ast
+import fnmatch
 import glob
 import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import unittest
 
@@ -440,6 +442,53 @@ class DocsTest(unittest.TestCase):
             see_also = text.split("## See also", 1)[1]
             self.assertIn("(quality-gates.md", see_also, name)
         self.assertIn("(quality-gates.md", read(ROOT, "docs", "README.md"))
+
+    def test_github_gates_page_and_the_pages_it_touches_link_to_each_other(self):
+        page = read(ROOT, "docs", "github-gates.md")
+        for name in ("quality-gates", "configuration", "commands", "guard-rails", "limitations", "how-it-works"):
+            text = read(ROOT, "docs", name + ".md")
+            self.assertIn("(%s.md" % name, page, name)
+            self.assertIn("(github-gates.md", text.split("## See also", 1)[1], name)
+        features = read(ROOT, "docs", "README.md").split("## Features", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("(github-gates.md)", features)
+
+    def test_github_gates_page_matches_the_engine(self):
+        sys.path.insert(0, os.path.join(ROOT, "kit", "specloop"))
+        self.addCleanup(sys.path.remove, sys.path[0])
+        import engine
+
+        page = read(ROOT, "docs", "github-gates.md")
+        first_cells = [row.split("|")[1].strip().strip("`") for row in table_rows(page)]
+        for prefix, keys in (("quality.github.", engine.QUALITY_GITHUB_KEYS), ("github.", engine.GATE_GITHUB_KEYS)):
+            self.assertEqual({c[len(prefix):] for c in first_cells if c.startswith(prefix)}, set(keys), prefix)
+        self.assertIn("runOn", first_cells)
+        workflow = page.split("```yaml\n", 1)[1].split("```", 1)[0]
+        self.assertIn("'%s**'" % engine.GITHUB_DEFAULTS["branchPrefix"], workflow)
+        setup = page.split("## Setup", 1)[1].split("\n## ", 1)[0]
+        file_name = re.search(r"\.github/workflows/([\w.-]+\.yml)", setup).group(1)
+        systems = re.search(r"os: \[([^\]]+)\]", workflow).group(1).split(",")
+        jobs = ["test (%s)" % system.strip() for system in systems]
+
+        blocks = [json.loads(b) for b in re.findall(r"```json\n(.*?)```", page, re.S) if '"gates"' in b]
+        self.assertEqual(len(blocks), 2)
+        for quality in (block["quality"] for block in blocks):
+            self.assertEqual(quality["github"]["workflow"], file_name)
+            for name, gate in quality["gates"].items():
+                self.assertLessEqual(set(gate), set(engine.GATE_KEYS), name)
+                self.assertLessEqual(set(gate.get("github", {})), set(engine.GATE_GITHUB_KEYS), name)
+                if "steps" in gate:
+                    self.assertIn(gate["steps"], engine.GATE_STEPS, name)
+                for pattern in gate.get("github", {}).get("jobs", []):
+                    self.assertTrue(any(fnmatch.fnmatchcase(job, pattern) for job in jobs), pattern)
+
+    def test_no_text_says_without_a_condition_that_specloop_never_pushes(self):
+        claim = re.compile(r"never\s+push|specloop[^.\n]*\bnever\b[^.\n]*\bpush|push[^.\n]*\?\s+Never\b", re.I)
+        paths = [os.path.join(ROOT, "README.md")]
+        for folder in ("kit", "docs", "site"):
+            for base, _, names in os.walk(os.path.join(ROOT, folder)):
+                paths += [os.path.join(base, n) for n in names if n.endswith((".md", ".py", ".json", ".sh"))]
+        found = [os.path.relpath(p, ROOT) for p in paths if claim.search(read(p))]
+        self.assertEqual([], found)
 
     def test_native_features_page_is_in_concepts_and_linked(self):
         page = read(ROOT, "docs", "native-features.md")

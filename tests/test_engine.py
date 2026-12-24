@@ -2112,7 +2112,7 @@ class FeatureModeTest(unittest.TestCase):
         self.assertIn("All 2 steps are finished on branch specloop/my-big-feature", out["systemMessage"])
         self.assertIn("9.0.0 is available (installed 0.2.0", out["systemMessage"])
         self.assertTrue(out["systemMessage"].endswith("to turn checks off."))
-        self.assertIn("specloop never pushes.\n\n[specloop] 9.0.0", out["systemMessage"])
+        self.assertIn("specloop does not push this branch.\n\n[specloop] 9.0.0", out["systemMessage"])
         self.assertEqual([], spawns)
 
     def test_feature_completion_message_is_unchanged_without_a_newer_version(self):
@@ -2120,7 +2120,7 @@ class FeatureModeTest(unittest.TestCase):
         out, spawns = self.finish_feature()
         self.assertNotIn("available", out["systemMessage"])
         self.assertIn("All 2 steps are finished", out["systemMessage"])
-        self.assertTrue(out["systemMessage"].endswith("specloop never pushes."))
+        self.assertTrue(out["systemMessage"].endswith("specloop does not push this branch."))
         self.assertEqual([], spawns)
 
     def test_feature_steps_in_between_carry_no_notice(self):

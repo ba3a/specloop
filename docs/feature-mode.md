@@ -74,7 +74,7 @@ If the commit fails (for example a pre-commit hook rejects it), the step goes ba
 
 ## Completion
 
-After the last step, the run is `done` and the final message lists every step as `<short sha> <title>` (or `(empty)`) with the branch name. Review the branch and open a pull request yourself: specloop never pushes, and `/sl-reset` never deletes the branch or its commits.
+After the last step, the run is `done` and the final message lists every step as `<short sha> <title>` (or `(empty)`) with the branch name. Review the branch and open a pull request yourself: specloop does not push that branch ([GitHub gates](github-gates.md) push a snapshot to a temporary one), and `/sl-reset` never deletes the branch or its commits.
 
 ## Context and status
 
