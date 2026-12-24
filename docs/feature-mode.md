@@ -120,3 +120,4 @@ The `feature` block of the [configuration](configuration.md). The keys for repla
 - [Size warnings](size-warnings.md): when to choose feature mode.
 - [Commands](commands.md): `/sl-feature`, `/sl-go` and `/sl-status`.
 - [Quality gates](quality-gates.md#feature-mode): the gates that run in each step before review, and `steps: "last"`.
+- [GitHub gates](github-gates.md#snapshot): the snapshot that holds what the step commit would hold.

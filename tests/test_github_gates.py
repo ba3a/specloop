@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -413,6 +414,158 @@ class ConsentFingerprintTest(GateProject):
 
     def test_a_change_of_mode_does_not(self):
         self.assertChange(({}, {}), ({"mode": "mixed"}, {}), False)
+
+
+class SnapshotProject(GithubProject):
+    """A repository with one commit, isolated from the developer's git configuration."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in [n for n in os.environ if n.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))] + ["EMAIL"]:
+            os.environ.pop(name, None)
+        self.git_init()
+        self.run_git("config", "core.autocrlf", "false")
+
+    def run_git(self, *args):
+        identity = ["-c", "user.name=Dev", "-c", "user.email=dev@example.invalid"]
+        return subprocess.run(["git"] + identity + list(args), cwd=self.root, check=True,
+                              stdout=subprocess.PIPE).stdout.decode("utf-8")
+
+    def write(self, name, text="x\n"):
+        path = os.path.join(self.root, *name.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", newline="\n") as f:
+            f.write(text)
+
+    def commit_all(self, *names):
+        for name in names:
+            self.write(name)
+        self.run_git("add", "--", ".gitignore", *names)
+        self.run_git("commit", "-q", "-m", "start", "--date", "@1600000000 +0300")
+
+    def files(self, commit):
+        return self.run_git("ls-tree", "-r", "--full-tree", "--name-only", commit).split()
+
+
+class SnapshotTest(SnapshotProject):
+
+    def setUp(self):
+        super().setUp()
+        self.write(".gitignore", "*.log\n")
+        self.commit_all("changed.txt", "deleted.txt")
+
+    def snapshot(self, state=None, root=None):
+        root = root or self.root
+        return workflow.snapshot_commit(root, workflow.load_config(root), state or {})
+
+    def change_tree(self):
+        self.write("changed.txt", "new content\n")
+        os.remove(os.path.join(self.root, "deleted.txt"))
+        for name in ("new/file.txt", "staged.txt", "mine.txt", "out/excluded.txt", "trace.log"):
+            self.write(name)
+        self.run_git("add", "staged.txt")
+        self.set_config({"feature": {"commitExclude": [".claude/specloop/", "out/"]}})
+
+    def observed(self):
+        with open(os.path.join(self.root, ".git", "index"), "rb") as f:
+            index = f.read()
+        files = {}
+        for directory, subdirs, names in os.walk(self.root):
+            subdirs[:] = [d for d in subdirs if d != ".git"]
+            for name in names:
+                with open(os.path.join(directory, name), "rb") as f:
+                    files[os.path.join(directory, name)] = f.read()
+        return (index, files, self.run_git("rev-parse", "HEAD"), self.run_git("symbolic-ref", "HEAD"),
+                self.run_git("for-each-ref"))
+
+    def test_content_in_single_and_feature_mode(self):
+        self.change_tree()
+        state = {"preexistingUntracked": ["mine.txt", "gone.txt"]}
+        for feature in ({}, {"mode": "feature", "branch": "main"}):
+            commit, left_out = self.snapshot(dict(state, **feature))
+            self.assertEqual([".github/workflows/ci.yml", ".gitignore", "changed.txt", "new/file.txt", "spec.md",
+                              "staged.txt"],
+                             self.files(commit), feature)
+            self.assertEqual("new content\n", self.run_git("show", commit + ":changed.txt"))
+            self.assertEqual(["mine.txt"], left_out)
+            self.assertEqual(self.run_git("rev-parse", "HEAD").strip(),
+                             self.run_git("rev-parse", commit + "^@").strip())
+
+    def test_nothing_in_the_repository_changes(self):
+        self.change_tree()
+        status = self.run_git("status", "--porcelain")
+        before = self.observed()
+        self.snapshot({"preexistingUntracked": ["mine.txt"]})
+        self.assertEqual(before, self.observed())
+        self.assertEqual(status, self.run_git("status", "--porcelain"))
+
+    def test_same_content_gives_the_same_commit(self):
+        self.change_tree()
+        first = self.snapshot()[0]
+        for key, value in (("user.name", "Other"), ("user.email", "o@example.invalid"),
+                           ("i18n.commitEncoding", "ISO-8859-1"), ("commit.gpgsign", "true")):
+            self.run_git("config", key, value)
+        with mock.patch.dict(os.environ, {"GIT_AUTHOR_NAME": "Env", "GIT_COMMITTER_DATE": "@1 +0000"}):
+            self.assertEqual(first, self.snapshot()[0])
+        for key in ("user.name", "user.email"):
+            self.run_git("config", "--unset", key)
+        self.run_git("config", "user.useConfigOnly", "true")
+        self.assertEqual(first, self.snapshot()[0])
+        dates = self.run_git("log", "-1", "--date=raw", "--format=%ad|%cd", "HEAD")
+        self.assertEqual(dates, self.run_git("log", "-1", "--date=raw", "--format=%ad|%cd", first))
+        self.assertEqual("specloop|specloop|specloop snapshot\n",
+                         self.run_git("log", "-1", "--format=%an|%cn|%s", first))
+        self.write("changed.txt", "other\n")
+        self.assertNotEqual(first, self.snapshot()[0])
+
+    def test_project_in_a_subdirectory(self):
+        project = os.path.join(self.root, "sub")
+        shutil.copytree(self.base, os.path.join(project, ".claude", "specloop"))
+        for name in ("sub/app.txt", "sub/mine.txt", "sub/out/x.txt", "out/kept.txt"):
+            self.write(name)
+        with open(os.path.join(project, ".claude", "specloop", "config.json"), "w") as f:
+            json.dump({"feature": {"commitExclude": [".claude/specloop/", "out/"]}}, f)
+        commit, left_out = self.snapshot({"preexistingUntracked": ["sub/mine.txt"]}, root=project)
+        files = self.files(commit)
+        self.assertIn("sub/app.txt", files)
+        self.assertIn("out/kept.txt", files)
+        self.assertEqual([], [f for f in files if f.startswith(("sub/out/", "sub/.claude/", "sub/mine"))])
+        self.assertEqual(["sub/mine.txt"], left_out)
+
+    def test_git_failure_gives_no_result(self):
+        with mock.patch.object(workflow, "git", return_value=(False, "boom")):
+            with self.assertRaises(workflow.NoResult) as caught:
+                self.snapshot()
+        self.assertIn("boom", caught.exception.reason)
+
+
+class SnapshotWithoutCommitTest(SnapshotProject):
+
+    def test_no_commit_gives_no_result(self):
+        with self.assertRaises(workflow.NoResult) as caught:
+            workflow.snapshot_commit(self.root, self.config(), {})
+        self.assertIn("no commit", caught.exception.reason)
+
+
+class TreeKeyTest(SnapshotProject):
+
+    def test_a_change_that_keeps_size_and_time_is_seen(self):
+        self.run_git("config", "core.trustctime", "false")
+        self.write(".gitignore", "")
+        path = os.path.join(self.root, "a.txt")
+        stamp = (1600000000, 1600000000)
+        self.write("a.txt", "aaaa\n")
+        os.utime(path, stamp)
+        self.run_git("add", ".gitignore", "a.txt")
+        self.run_git("commit", "-q", "-m", "start")
+        os.utime(os.path.join(self.root, ".git", "index"), stamp)  # as if written in the same instant as a.txt
+        key = workflow.tree_key(self.root, self.config())
+        self.write("a.txt", "bbbb\n")
+        os.utime(path, stamp)
+        self.assertNotEqual(key, workflow.tree_key(self.root, self.config()))
 
 
 if __name__ == "__main__":

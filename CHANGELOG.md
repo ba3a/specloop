@@ -13,6 +13,7 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 ### Fixed
 
 - PreToolUse now also denies the commands that only a person may run when their arguments are quoted.
+- A gate no longer reuses an earlier pass when a file changed but kept its size and modification time, right after git wrote its index.
 
 ## [0.5.0] - 2026-12-22
 

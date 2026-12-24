@@ -100,6 +100,14 @@ class LockBusy(Exception):
     """A lock was still taken after the wait."""
 
 
+class NoResult(Exception):
+    """A gate that runs on GitHub got no result, and `reason` says why. It is never a failed test."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class Unchanged(Exception):
     """Raised inside update_state: leave the state as it is and return `value`."""
 
@@ -3196,6 +3204,28 @@ def measure_baselines(root, config, state, outcome):
 
 _UNSET = object()
 TREE_KEY_EXCLUDES = ("**/.claude/specloop/run/**", "**/.claude/specloop/state.*", "**/.claude/specloop/update.*")
+SNAPSHOT_NAME = "specloop"
+SNAPSHOT_EMAIL = "specloop@localhost"
+SNAPSHOT_MESSAGE = "specloop snapshot"
+
+
+@contextlib.contextmanager
+def index_copy(index):
+    """An environment whose GIT_INDEX_FILE is a temporary copy of the index file `index`, so that git can stage
+    without touching the real one. The copy keeps the modification time: git compares it with the times of the
+    files, and with a newer one it can miss a change that kept the size and time of a file."""
+    fd, temp = tempfile.mkstemp(prefix="specloop-index-")
+    os.close(fd)
+    try:
+        os.remove(temp)
+        if os.path.isfile(index):
+            shutil.copy2(index, temp)
+        yield dict(os.environ, GIT_INDEX_FILE=temp)
+    finally:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
 
 
 def tree_key(root, config):
@@ -3210,30 +3240,20 @@ def tree_key(root, config):
             raise subprocess.TimeoutExpired("git", timeout)
         return proc.stdout.decode("utf-8", errors="replace").strip() if proc.returncode == 0 else None
 
-    fd, temp = tempfile.mkstemp(prefix="specloop-index-")
-    os.close(fd)
     try:
-        os.remove(temp)
         head = run(["rev-parse", "--verify", "-q", "HEAD"]) or "no-commit"
         index = run(["rev-parse", "--path-format=absolute", "--git-path", "index"])
         if not index:
             return None
-        if os.path.isfile(index):
-            shutil.copyfile(index, temp)
-        env = dict(os.environ, GIT_INDEX_FILE=temp)
         excludes = [":(exclude,glob)%s" % pattern for pattern in TREE_KEY_EXCLUDES]
-        if run(["add", "-A", "--", ":/"] + excludes, env) is None:
-            return None
-        tree = run(["write-tree"], env)
+        with index_copy(index) as env:
+            if run(["add", "-A", "--", ":/"] + excludes, env) is None:
+                return None
+            tree = run(["write-tree"], env)
         if not tree:
             return None
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    finally:
-        try:
-            os.remove(temp)
-        except OSError:
-            pass
     return hashlib.sha256(("%s\n%s" % (head, tree)).encode("utf-8")).hexdigest()
 
 
@@ -3455,11 +3475,12 @@ def record_baseline(state, measured):
 
 # --- feature mode ----------------------------------------------------------------
 
-def git(root, config, *args, raw=False):
-    """Run git with feature.gitTimeoutSec. Return (ok, output); never raises."""
+def git(root, config, *args, raw=False, env=None):
+    """Run git with feature.gitTimeoutSec, in `env` or else the engine's environment. Return (ok, output); never
+    raises."""
     try:
         proc = run_limited(["git"] + list(args), config.get("feature", {}).get("gitTimeoutSec", 60),
-                           cwd=root, merge_stderr=True)
+                           cwd=root, env=env, merge_stderr=True)
     except OSError as e:
         return False, "git could not be run: %s" % e
     if proc.timed_out:
@@ -3726,6 +3747,60 @@ def _matches(path, prefixes):
     return any(path == p.rstrip("/") or path.startswith(p.rstrip("/") + "/") for p in prefixes)
 
 
+def stage_step(top, prefix, config, state, env=None):
+    """Stage in the index of `env` what a step commit holds: everything in the work tree `top`, without
+    feature.commitExclude (relative to the project, which is `prefix` inside the work tree) and
+    preexistingUntracked. Return (error or None, the preexisting paths that were left out)."""
+    ok, out = git(top, config, "add", "-A", env=env)
+    if not ok:
+        return "git add -A failed:\n" + out, []
+    ok, out = git(top, config, "diff", "--cached", "--name-only", "-z", raw=True, env=env)
+    if not ok:
+        return "git diff --cached failed:\n" + out, []
+    excluded = [prefix + p for p in config["feature"].get("commitExclude", [])]
+    preexisting = set(state.get("preexistingUntracked", []))
+    unstage = [p for p in out.split("\0") if p and (p in preexisting or _matches(p, excluded))]
+    for start in range(0, len(unstage), 100):
+        ok, out = git(top, config, "reset", "-q", "--", *unstage[start:start + 100], env=env)
+        if not ok:
+            return "git reset failed:\n" + out, []
+    return None, [p for p in unstage if p in preexisting]
+
+
+def snapshot_commit(root, config, state):
+    """Commit what the step commit would hold on top of HEAD, without changing HEAD, the index, a branch or the
+    working tree. The same content on the same HEAD gives the same id: the identity and message are fixed and
+    the dates are those of HEAD. Return (commit id, preexisting untracked paths left out). Raises NoResult."""
+
+    def run(cwd, *args, env=None):
+        ok, out = git(cwd, config, *args, env=env)
+        if not ok:
+            raise NoResult("the snapshot failed: git %s: %s" % (" ".join(args), out))
+        return out
+
+    top = run(root, "rev-parse", "--show-toplevel")
+    prefix = run(root, "rev-parse", "--show-prefix")
+    if not git(root, config, "rev-parse", "--verify", "-q", "HEAD")[0]:
+        raise NoResult("the snapshot failed: there is no commit yet")
+    dates = run(root, "log", "-1", "--no-show-signature", "--date=raw", "--format=%ad%n%cd", "HEAD")
+    author_date, committer_date = dates.splitlines()[-2:]
+    index = run(root, "rev-parse", "--path-format=absolute", "--git-path", "index")
+    try:
+        with index_copy(index) as env:
+            error, left_out = stage_step(top, prefix, config, state, env)
+            if error:
+                raise NoResult("the snapshot failed: " + error)
+            tree = run(top, "write-tree", env=env)
+    except OSError as e:
+        raise NoResult("the snapshot failed: %s" % e) from e
+    env = dict(os.environ, GIT_AUTHOR_NAME=SNAPSHOT_NAME, GIT_AUTHOR_EMAIL=SNAPSHOT_EMAIL,
+               GIT_AUTHOR_DATE="@" + author_date, GIT_COMMITTER_NAME=SNAPSHOT_NAME,
+               GIT_COMMITTER_EMAIL=SNAPSHOT_EMAIL, GIT_COMMITTER_DATE="@" + committer_date)
+    commit = run(top, "-c", "i18n.commitEncoding=utf-8", "commit-tree", "--no-gpg-sign", tree, "-p", "HEAD",
+                 "-m", SNAPSHOT_MESSAGE, env=env)
+    return commit, left_out
+
+
 def commit_step(root, config, state):
     """Stage and commit the current step. Return ('committed', sha), ('empty', None) or ('failed', output)."""
     ok, top = git(root, config, "rev-parse", "--show-toplevel")
@@ -3734,19 +3809,9 @@ def commit_step(root, config, state):
     ok, prefix = git(root, config, "rev-parse", "--show-prefix")
     if not ok:
         return "failed", "git rev-parse --show-prefix failed:\n" + prefix
-    ok, out = git(top, config, "add", "-A")
-    if not ok:
-        return "failed", "git add -A failed:\n" + out
-    ok, out = git(top, config, "diff", "--cached", "--name-only", "-z", raw=True)
-    if not ok:
-        return "failed", "git diff --cached failed:\n" + out
-    excluded = [prefix + p for p in config["feature"].get("commitExclude", [])]
-    preexisting = set(state.get("preexistingUntracked", []))
-    unstage = [p for p in out.split("\0") if p and (p in preexisting or _matches(p, excluded))]
-    for start in range(0, len(unstage), 100):
-        ok, out = git(top, config, "reset", "-q", "--", *unstage[start:start + 100])
-        if not ok:
-            return "failed", "git reset failed:\n" + out
+    error, _ = stage_step(top, prefix, config, state)
+    if error:
+        return "failed", error
     if git(top, config, "diff", "--cached", "--quiet")[0]:
         return "empty", None
     message = _render(config["feature"].get("commitMessage", "{type}: {step_title}"), state)

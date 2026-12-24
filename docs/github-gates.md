@@ -90,6 +90,12 @@ When the mode sends a gate to GitHub, `/sl-go` refuses to start, `/sl-quality mo
 
 The Stop hook checks the consent and the work tree again, and a gate that lacks one of them is [broken](quality-gates.md#broken-gates).
 
+## Snapshot
+
+GitHub gets a snapshot: a commit on top of `HEAD` that holds what the [step commit](feature-mode.md) would hold. It has the tracked changes and the new files, without ignored files, `feature.commitExclude` and the files that were already untracked when the run started (`preexistingUntracked`), in single mode too. Making it does not change `HEAD`, the index, your branches or the working tree.
+
+The author, committer and message are fixed, and the dates are those of `HEAD`. So the same content on the same `HEAD` gives the same commit id, and the snapshot does not show your git identity.
+
 ## Validation
 
 `/sl-go` and the Stop hook check these settings with the rest of the [quality block](quality-gates.md#validation). They refuse:
@@ -111,5 +117,6 @@ A change to these keys during a run counts as a change to the [quality block](qu
 
 - [Quality gates](quality-gates.md): the gates, their other keys and their results.
 - [Configuration](configuration.md): the configuration files and their layering.
+- [Feature mode](feature-mode.md): the step commit that a snapshot matches.
 - [Commands](commands.md#sl-quality): the forms of `/sl-quality`.
 - [Guard rails](guard-rails.md#switching-the-quality-mode): who may switch the mode.
