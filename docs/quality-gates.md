@@ -299,8 +299,10 @@ The linter and type-check gates of a preset also declare `protect` (the tool's c
 1. Read the build files and adapt the preset: keep only the gates whose tasks and tools exist (for Gradle, check the task list), and add gates for tools the project has that the preset lacks.
 2. Propose `protect` and `forbid` entries that fit the project.
 3. Run every gate once with `/sl-quality run`. If the project is not clean today, suggest the tool's own baseline (for example a detekt baseline file) or `legacy: "ratchet"` (see [Existing problems](#existing-problems)).
-4. Show you the block and the results, and write it only after you approve. It changes only the `quality` key of `config.json`, keeps the file's other keys, and never touches `config.local.json`.
-5. If the block's `timeoutSec` is above the [budget in force](#time-budget), say that the install command must be run again.
+4. Offer a [GitHub gate](github-gates.md#setup) when a workflow runs the test command.
+5. Show you the block and the results, and write it only after you approve. It changes only the `quality` key of `config.json` and keeps the file's other keys.
+6. For a GitHub gate, ask for [consent](github-gates.md#consent) and then for mode `"mixed"`. Only these answers go to `config.local.json`.
+7. If the block's `timeoutSec` is above the [budget in force](#time-budget), say that the install command must be run again.
 
 ## Changing gates in config.local.json
 
@@ -330,6 +332,7 @@ The shipped `review.md` and `step-review.md` tell the reviewer to read `run/qual
 
 - every merged gate in the order it runs, with its phases, level, steps and last result from `qualityResults` in `state.json` (with the metric value, and the reason of a broken or skipped gate), or `not run`, and, when a gate has a `github` block, [where each gate runs and ran](github-gates.md#where-a-gate-ran);
 - the [validation](#validation) errors, if any;
+- a [warning about a duplicate check](github-gates.md#duplicate-check), when a phase check repeats a gate on GitHub;
 - a warning when `quality.timeoutSec` is above the budget in force (see [Time budget](#time-budget)). It names the install command that fixes it: `python install.py <project>` from the specloop clone, with the options recorded by the installer (`--scope`, `--no-gitignore`) when there are any;
 - the programs gates start that cannot be found. specloop judges the first word of each command (leading `VAR=value` words are skipped) with `shutil.which`; shell builtins and keywords are not judged, and a path such as `./gradlew` counts as found when the file exists in the project. The check uses the `PATH` of the command, which may differ from the shell the gate runs in, so treat it as a hint.
 

@@ -339,6 +339,77 @@ class ModeCommandTest(ModeProject):
             self.assertIn("mode [local|github|mixed [--save]]", f.read())
 
 
+class DuplicateCheckTest(ModeProject):
+    """The warning of `quality` about an implement check that a GitHub gate repeats."""
+
+    KEY = '"phases": {"implement": {"check": null}}'
+    STEP_KEY = '"feature": {"stepPhases": {"implement": {"check": null}}}'
+
+    def overview(self, check="npm  test", mode="mixed", step_check=None, **gate):
+        keys = {"phases": {"implement": {"check": {"type": "command", "command": check}}}}
+        if step_check:
+            keys["feature"] = {"stepPhases": {"implement": {"check": {"type": "command", "command": step_check}}}}
+        return self.show(self.gate(command="npm test ", **gate), mode, keys)
+
+    def show(self, gates, mode, keys):
+        self.set_gates(gates, mode=mode)
+        config = json.loads(self.read(os.path.join(self.base, "config.json")))
+        self.write_json("config.json", dict(config, **keys))
+        return self.quality("")
+
+    def test_a_duplicate_command_is_warned_about_with_the_key(self):
+        out = self.overview()
+        self.assertIn("still runs locally first", out)
+        self.assertIn(self.KEY, out)
+        self.assertNotIn(self.STEP_KEY, out)  # the step phase takes the check over
+
+    def test_no_warning_in_mode_local_or_for_another_command(self):
+        for keys in ({"mode": "local"}, {"check": "npm run lint"}, {"runOn": "local"}, {"phases": ["review"]}):
+            with self.subTest(keys=keys):
+                self.assertNotIn("still runs locally", self.overview(**keys))
+
+    def test_the_own_check_of_the_step_phase_is_covered(self):
+        out = self.overview(check="npm run lint", step_check="npm test")
+        self.assertIn(self.STEP_KEY, out)
+        self.assertNotIn(self.KEY, out)
+
+    def test_the_warning_says_what_removing_the_check_would_lose(self):
+        out = self.overview(steps="last", level="warn")
+        self.assertIn("only on the last step", out)
+        self.assertIn("would then not block", out)
+
+    def test_an_identical_own_check_of_the_step_phase_gets_its_key_too(self):
+        out = self.overview(check="npm test", step_check="npm test")
+        self.assertIn(self.KEY, out)
+        self.assertIn(self.STEP_KEY, out)
+
+    def test_gates_with_the_same_command_share_one_warning(self):
+        gates = {"linux": self.gate(command="npm test")["g"],
+                 "windows": self.gate(command="npm test", steps="last")["g"]}
+        out = self.show(gates, "mixed", {"phases": {"implement": {"check": {"type": "command", "command": "npm test"}}}})
+        self.assertEqual(1, out.count("still runs locally first"))
+        self.assertIn("gates linux, windows", out)
+        self.assertNotIn("only on the last step", out)  # linux runs the command on every step
+        self.assertNotIn("would then not block", out)
+
+    def test_init_makes_no_gh_call(self):
+        with mock.patch.object(workflow, "run_limited", wraps=workflow.run_limited) as run:
+            out = self.quality("init go")
+        self.assertIn("Workflow files in .github/workflows/: ci.yml", out)
+        self.assertEqual([], [c for c in run.call_args_list if c[0][0][:len(FAKE_GH)] == FAKE_GH])
+
+    def test_the_template_asks_for_consent_and_the_mode_apart(self):
+        with open(os.path.join(os.path.dirname(KIT), "commands", "quality.md"), encoding="utf-8") as f:
+            steps = {line.split(".")[0]: line for line in f.read().splitlines() if line[:1].isdigit()}
+        consent = [n for n, line in steps.items() if "whether to allow pushes" in line]
+        mode = [n for n, line in steps.items() if "whether to set `quality.mode`" in line]
+        self.assertEqual((1, 1), (len(consent), len(mode)))
+        self.assertNotEqual(consent, mode)
+        for text in ("config.local.json", "Only after a yes", "not valid JSON", "keep every other key", "public"):
+            self.assertIn(text, steps[consent[0]])
+        self.assertIn("unless the user asks", steps["5"])
+
+
 class ModeGuardTest(ModeProject):
 
     COMMANDS = ("sh .claude/specloop/run.sh quality mode", "sh .claude/specloop/run.sh quality mode github --save",

@@ -56,6 +56,26 @@ Each person who agrees to push sets this in `config.local.json`:
 | `github.jobs` | all jobs | Glob patterns of the job names that count. |
 | `github.logFrom` | none | A regular expression; the reported log starts at its first match. |
 
+## Setup
+
+[`/sl-quality init`](quality-gates.md#presets-and-guided-setup) lists the files in `.github/workflows/`, with no network call. The guided setup then:
+
+- offers a GitHub gate only when one of these workflows runs the project's test command, and checks that it has a `push` trigger for the branch prefix;
+- creates or changes no workflow file unless you ask;
+- says whether the repository is public;
+- asks whether to allow pushes, and writes `allowPush` only after a yes, only to `config.local.json`;
+- asks separately whether to set `quality.mode` to `"mixed"`, because a GitHub gate runs locally in the default mode.
+
+### Duplicate check
+
+A phase `check` always runs locally. When the check of `implement` is the same command (spaces aside) as a gate of `implement` that runs on GitHub in the effective mode, `/sl-quality` warns once, names those gates and shows the setting:
+
+```json
+"phases": { "implement": { "check": null } }
+```
+
+It covers `feature.stepPhases.implement` too, which takes over this check when it has none of its own. A check of its own gets its own warning and setting.
+
 ## Modes and precedence
 
 | Mode | A gate with a `github` block and `runOn: "github"` | A gate with a `github` block and `runOn: "local"` | A gate without a `github` block |

@@ -4275,6 +4275,15 @@ class PresetsTest(GateProject):
         self.assertIn("Unknown preset 'cobol'", out)
         self.assertIn(", ".join(PRESET_NAMES), out)
 
+    def test_init_lists_the_workflow_files(self):
+        for name in ("release.yaml", "ci.yml", "notes.txt"):
+            self.touch(".github/workflows/" + name)
+        for args in ("init", "init go"):
+            self.assertIn("Workflow files in .github/workflows/: ci.yml, release.yaml", self.quality(args))
+
+    def test_init_without_workflow_files_does_not_mention_them(self):
+        self.assertNotIn("Workflow files", self.quality("init go"))
+
     def test_init_with_two_names_prints_the_usage(self):
         self.assertIn("Usage:", self.quality("init go rust"))
 
@@ -4322,7 +4331,7 @@ class PresetsTest(GateProject):
         self.assertIn("baseline", text)
         self.assertIn("Write nothing before the user approves", text)
         self.assertIn("`quality` key", text)
-        self.assertIn("Never touch `.claude/specloop/config.local.json`", text)
+        self.assertIn("Never write `allowPush` to this file", text)
         self.assertIn("install command", text)
         self.assertNotIn("/sl-", text)
 

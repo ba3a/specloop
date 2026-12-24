@@ -13,6 +13,8 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 - When a gate has a `github` block, `run/quality.md`, `/sl-status`, `/sl-quality` and the gate list of the agent show where each gate runs or ran. The failed jobs of a GitHub gate share the message limit. See [Where a gate ran](docs/github-gates.md#where-a-gate-ran).
 - `/sl-quality run` sends each gate where the mode sends it, and `--local` or `--github` overrides that for one call. It says before a push that it pushes. See [Manual runs](docs/github-gates.md#manual-runs).
 - `/sl-quality mode` shows where the gates run and switches the mode, for the run or in `config.local.json`. Claude may run it in the chat that owns the run, not in a subagent. See [Switching the mode](docs/github-gates.md#switching-the-mode).
+- `/sl-quality init` lists the workflow files, and the guided setup offers GitHub gates and asks separately for push consent and for mode `"mixed"`. See [Setup](docs/github-gates.md#setup).
+- `/sl-quality` warns when the `implement` check runs the same command as a gate on GitHub. See [Duplicate check](docs/github-gates.md#duplicate-check).
 
 ### Fixed
 

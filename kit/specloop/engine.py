@@ -1794,16 +1794,21 @@ def _is_workflow_name(value):
     return isinstance(value, str) and value.endswith((".yml", ".yaml")) and "/" not in value and "\\" not in value
 
 
+def _workflows_dir(root, config):
+    """.github/workflows/ at the top of the git work tree, or of the project when there is no work tree."""
+    ok, out = git(root, config, "rev-parse", "--show-toplevel")
+    return os.path.join(out if ok and out else root, ".github", "workflows")
+
+
 def _workflow_lookup(root, config):
     """A test for whether a file is in .github/workflows/ at the top of the git work tree, or of the project when
     there is no work tree. Git is asked at the first call only."""
-    tops: list = []
+    found: list = []
 
     def exists(name):
-        if not tops:
-            ok, out = git(root, config, "rev-parse", "--show-toplevel")
-            tops.append(out if ok and out else root)
-        directory = os.path.join(tops[0], ".github", "workflows")
+        if not found:
+            found.append(_workflows_dir(root, config))
+        directory = found[0]
         try:
             # the listing, not only isfile: GitHub tells "CI.yml" from "ci.yml", Windows and macOS do not
             return name in os.listdir(directory) and os.path.isfile(os.path.join(directory, name))
@@ -5768,6 +5773,50 @@ def quality_usage(config):
     ])
 
 
+def _check_command(phase):
+    """The command of a phase's `command` check with its spaces normalized, or None."""
+    check = phase.get("check") if isinstance(phase, dict) else None
+    if not (isinstance(check, dict) and check.get("type") == "command" and isinstance(check.get("command"), str)):
+        return None
+    return " ".join(check["command"].split()) or None
+
+
+def duplicate_check_warnings(config, mode):
+    """A warning for each implement check that runs the command of implement gates on GitHub, so that the command
+    still runs locally first. A step phase without a check of its own carries the check object of `phases`."""
+    top = (config.get("phases") or {}).get("implement") or {}
+    step = (config["feature"].get("stepPhases") or {}).get("implement") or {}
+    checks = [("phases.implement.check", top, '"phases": {"implement": {"check": null}}')]
+    if step.get("check") is not top.get("check"):
+        checks.append(("feature.stepPhases.implement.check", step,
+                       '"feature": {"stepPhases": {"implement": {"check": null}}}'))
+    remote = {}
+    for name, gate in quality_gates(config).items():
+        phases = gate.get("phases", DEFAULT_GATE_PHASES)
+        if (gate_place(gate, mode) == "github" and _string_list(phases) and "implement" in phases
+                and isinstance(gate.get("command"), str)):
+            remote[name] = gate
+    warnings = []
+    for where, phase, setting in checks:
+        command = _check_command(phase)
+        same = {n: g for n, g in remote.items() if " ".join(g["command"].split()) == command}
+        if not same:
+            continue
+        one = len(same) == 1
+        text = ("Warning: %s runs the same command as %s %s, which %s on GitHub, so it still runs locally first. "
+                "To run it only on GitHub, set %s in %s or %s."
+                % (where, "gate" if one else "gates", ", ".join(same), "runs" if one else "run", setting,
+                   _rel("config.json"), _rel("config.local.json")))
+        if all(g.get("steps") == "last" for g in same.values()):
+            text += (" %s only on the last step, so the other steps would then not run it."
+                     % ("The gate runs" if one else "The gates run"))
+        if all(g.get("level", "block") != "block" for g in same.values()):
+            text += (" %s, so a failure would then not block."
+                     % ("The gate only warns" if one else "The gates only warn"))
+        warnings.append(text)
+    return warnings
+
+
 def quality_overview(root, config):
     try:
         state = load_state(root) or {}
@@ -5781,6 +5830,8 @@ def quality_overview(root, config):
     if not reason:
         warning = quality_budget_warning(root, config)
         lines += ([""] + [warning]) if warning else []
+        duplicates = duplicate_check_warnings(config, current_mode(config, state))
+        lines += ([""] + duplicates) if duplicates else []
         tools = quality_tool_lines(root, config)
         lines += ([""] + tools) if tools else []
     return "\n".join(lines)
@@ -6090,9 +6141,20 @@ def preset_lines(name, preset, detected=None):
     return [head + ":", json.dumps({"quality": preset["quality"]}, indent=2)]
 
 
+def workflow_file_lines(root, config):
+    """The workflow files of the project, for the guided setup of GitHub gates. Makes no network call."""
+    directory = _workflows_dir(root, config)
+    try:
+        names = sorted(n for n in os.listdir(directory)
+                       if n.endswith((".yml", ".yaml")) and os.path.isfile(os.path.join(directory, n)))
+    except OSError:
+        return []
+    return ["Workflow files in .github/workflows/: %s" % ", ".join(names)] if names else []
+
+
 def quality_init(root, config, args):
     """/sl-quality init [preset]: print the presets whose detect files exist, or the named one, for Claude to adapt
-    (see the command template). Refuses during a run. Changes nothing."""
+    (see the command template), then the workflow files. Refuses during a run. Changes nothing."""
     quality = cmd_name(config, "quality")
     if len(args) > 1:
         return quality_usage(config)
@@ -6107,19 +6169,23 @@ def quality_init(root, config, args):
     if not presets:
         return "No presets are installed (expected %s/*.json); install specloop again." % _rel(PRESETS_DIR)
     names = ", ".join(presets)
+    workflows = workflow_file_lines(root, config)
+    workflows = [""] + workflows if workflows else []
     if args:
         if args[0] not in presets:
             return "Unknown preset %r. The presets are: %s." % (args[0], names)
-        return "\n".join(preset_lines(args[0], presets[args[0]]))
+        return "\n".join(preset_lines(args[0], presets[args[0]]) + workflows)
     lines = []
     for name, preset in presets.items():
         detected = preset_detected(root, preset)
         if detected:
             lines += preset_lines(name, preset, detected) + [""]
     if not lines:
-        return "No preset matches this project. The presets are: %s.\nName one to print it: %s init <preset>." % (
-            names, quality)
-    return "\n".join(lines).rstrip()
+        lines = ["No preset matches this project. The presets are: %s." % names,
+                 "Name one to print it: %s init <preset>." % quality]
+    if lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines + workflows)
 
 
 def mode_overview(root, config):
