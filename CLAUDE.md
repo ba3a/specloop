@@ -35,6 +35,8 @@ tests/                                unittest suites for the engine, the instal
                                       tests/test_landing.py guards site/landing.md: front matter, known unique section markers, links and images, brand files
 tests/run_parallel.py                 runs the suites on several worker processes
 tests/gitfixture.py                   git repositories for update tests: built once per process, copied per test
+tests/test_github_gates.py            tests of the GitHub gates
+tests/fakegh.py                       a fake gh for them: answers from files in a directory and records its calls
 README.md                             short introduction, at most 80 lines
 CHANGELOG.md                          release history (Keep a Changelog); repository root only, not installed
 docs/README.md                        documentation index: every page listed once, in four groups

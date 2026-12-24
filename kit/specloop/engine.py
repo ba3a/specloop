@@ -49,6 +49,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -3926,6 +3927,125 @@ def github_repository(root, config, remote, timeout):
                 return "%s/%s/%s" % match.group("host", "owner", "repo")
     raise NoResult("the URL of the remote %s does not name a repository as host/owner/repo (https, ssh or "
                    "user@host:owner/repo): %s" % (remote, _without_credentials(url)))
+
+
+# --- GitHub Actions API -----------------------------------------------------------
+# Every gh call is in this group, so that another CI service can be added next to it. `repository` is the
+# host/owner/repo of github_repository, and `timeout` limits each call in seconds. Nothing here raises for an answer.
+
+GH_LOG_LINES = 200
+GH_LOG_FLAG = "--allow-escape-sequences"  # without it, gh 2.102.0 prints nothing for a log with colour codes
+_TERMINAL_CODES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])?")
+_LOG_TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?", re.MULTILINE)
+
+
+def _gh_api(root, repository, path, timeout, *options):
+    """Run `gh api` on repos/<owner>/<repo>/<path>. Return (output bytes, None) or (None, error text)."""
+    host, owner, repo = repository.split("/")
+    args = ["api", "--hostname", host, *options, "repos/%s/%s/%s" % (owner, repo, path)]
+    env = dict(os.environ, GH_PROMPT_DISABLED="1", NO_COLOR="1", CLICOLOR="0", GH_NO_UPDATE_NOTIFIER="1",
+               GH_NO_EXTENSION_UPDATE_NOTIFIER="1")
+    for forced in ("GH_FORCE_TTY", "CLICOLOR_FORCE"):
+        env.pop(forced, None)
+
+    def failed(why):
+        return None, "%s api %s failed: %s" % (GH[0], args[-1], why)
+
+    try:
+        result = run_limited(GH + args, timeout, cwd=root, env=env)
+    except OSError as e:
+        return failed(e)
+    if result.timed_out:
+        return failed("timed out after %s s%s" % (_seconds_text(timeout), leftovers_note(result)))
+    if result.returncode != 0:
+        output = (result.stderr.strip() or result.stdout.strip()).decode("utf-8", "replace")
+        # gh states the problem first; a usage text can follow it
+        return failed(head(output, 500) or "exit code %s" % result.returncode)
+    return result.stdout, None
+
+
+def _gh_json(root, repository, path, timeout, valid):
+    """_gh_api for a JSON answer that `valid` accepts. Return (value, None) or (None, error text)."""
+    output, error = _gh_api(root, repository, path, timeout)
+    if output is None:
+        return None, error
+    try:
+        value = json.loads(output.decode("utf-8"))
+        if valid(value):
+            return value, None
+    except (ValueError, RecursionError):
+        pass
+    return None, "%s api %s gave an unexpected answer: %s" % (GH[0], path, head(output.decode("utf-8", "replace"), 200))
+
+
+def _is_record(value):
+    return isinstance(value, dict) and _is_int(value.get("id"))
+
+
+def _is_record_page(value, key):
+    return isinstance(value, dict) and isinstance(value.get(key), list) and all(map(_is_record, value[key]))
+
+
+def gh_runs(root, repository, workflow, sha, timeout):
+    """The runs of a workflow file for a commit, newest first. Return (runs, None) or (None, error text)."""
+    path = "actions/workflows/%s/runs?head_sha=%s&per_page=100" % (urllib.parse.quote(workflow), sha)
+    value, error = _gh_json(root, repository, path, timeout, lambda v: _is_record_page(v, "workflow_runs"))
+    if value is None:
+        return None, error
+    return sorted(value["workflow_runs"], key=lambda r: r["id"], reverse=True), None
+
+
+def gh_run(root, repository, run_id, timeout):
+    """One run. Return (run, None) or (None, error text)."""
+    return _gh_json(root, repository, "actions/runs/%d" % run_id, timeout, _is_record)
+
+
+def gh_jobs(root, repository, run_id, timeout):
+    """All jobs of a run. Return (jobs, None) or (None, error text)."""
+    jobs, page = [], 1
+    while True:
+        value, error = _gh_json(root, repository, "actions/runs/%d/jobs?per_page=100&page=%d" % (run_id, page),
+                                timeout, lambda v: _is_record_page(v, "jobs") and _is_int(v.get("total_count")))
+        if value is None:
+            return None, error
+        jobs.extend(value["jobs"])
+        if len(jobs) >= value["total_count"]:
+            return jobs, None
+        if not value["jobs"]:
+            return None, "GitHub listed %d of %d jobs of run %d" % (len(jobs), value["total_count"], run_id)
+        page += 1
+
+
+def gh_cancel(root, repository, run_id, timeout):
+    """Cancel a run. Return None, or an error text."""
+    return _gh_api(root, repository, "actions/runs/%d/cancel" % run_id, timeout, "-X", "POST")[1]
+
+
+def gh_job_log(root, repository, job_id, log_from, timeout):
+    """The log of a job without timestamps and colour codes: from the first match of `log_from`, else the last
+    GH_LOG_LINES lines. A line that says so when the log cannot be read."""
+    path = "actions/jobs/%d/logs" % job_id
+    output, error = _gh_api(root, repository, path, timeout, GH_LOG_FLAG)
+    if output is None and "unknown flag" in error:
+        output, error = _gh_api(root, repository, path, timeout)
+    if not output:
+        return "(the log of job %d cannot be read: %s)" % (job_id, " ".join((error or "it is empty").split()))
+    text = _TERMINAL_CODES.sub("", output.decode("utf-8", "replace").replace("\ufeff", ""))
+    text = _LOG_TIMESTAMP.sub("", "\n".join(LINE_BREAK.split(text))).rstrip("\n")
+    match = re.search(log_from, text, re.MULTILINE) if log_from else None
+    if match:
+        return text[match.start():]
+    return "\n".join(text.split("\n")[-GH_LOG_LINES:])
+
+
+def gh_annotations(root, repository, job, timeout):
+    """The annotation messages of a job's check run. Best effort: an empty list when they cannot be read."""
+    check_run = str(job.get("check_run_url")).rsplit("/", 1)[-1]
+    if not check_run.isdigit():
+        return []
+    value, _ = _gh_json(root, repository, "check-runs/%s/annotations" % check_run, timeout,
+                        lambda v: isinstance(v, list))
+    return [a["message"] for a in value or [] if isinstance(a, dict) and _non_empty_string(a.get("message"))]
 
 
 def commit_step(root, config, state):

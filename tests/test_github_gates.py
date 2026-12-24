@@ -12,6 +12,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import gitfixture
+from fakegh import FakeGh
 from test_quality import KIT, GateProject, GithubProject, workflow
 
 FAKE_GH = [sys.executable, "fake_gh.py"]
@@ -772,6 +773,169 @@ class RepositoryNameTest(BranchProject):
                 self.name(url)
             self.assertIn("host/owner/repo", caught.exception.reason)
             self.assertNotIn("secret", caught.exception.reason)
+
+
+class ApiTest(GithubProject):
+    """The gh calls, against the fake gh, for the repository of the remote origin."""
+
+    ESC = "\x1b"
+    OLD = False
+
+    def setUp(self):
+        super().setUp()
+        self.git_init()
+        subprocess.run(["git", "remote", "add", "origin", "git@ghe.example.com:octo/app.git"], cwd=self.root,
+                       check=True)
+        self.repository = workflow.github_repository(self.root, self.config(), "origin", 60)
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        self.fake = FakeGh(directory, old=self.OLD)
+        patcher = mock.patch.object(workflow, "GH", self.fake.command)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def call(self, function, *args, timeout=60):
+        return function(self.root, self.repository, *args, timeout)
+
+    def sent(self, *paths, options=()):
+        return [["api", "--hostname", "ghe.example.com", *options, "repos/octo/app/" + path] for path in paths]
+
+
+class ApiCallTest(ApiTest):
+
+    def test_runs_of_a_workflow_by_commit_newest_first(self):
+        self.fake.answer("GET actions/workflows/*", {"json": {"total_count": 2, "workflow_runs": [
+            {"id": 7}, {"id": 9}]}})
+        self.assertEqual(([{"id": 9}, {"id": 7}], None), self.call(workflow.gh_runs, "my ci.yml", "abc"))
+        self.assertEqual(self.sent("actions/workflows/my%20ci.yml/runs?head_sha=abc&per_page=100"), self.fake.calls())
+
+    def test_one_run_and_cancel(self):
+        self.fake.answer("GET actions/runs/7", {"json": {"id": 7, "status": "queued"}})
+        self.fake.answer("POST actions/runs/7/cancel", {"json": {}})
+        self.assertEqual(({"id": 7, "status": "queued"}, None), self.call(workflow.gh_run, 7))
+        self.assertIsNone(self.call(workflow.gh_cancel, 7))
+        self.assertEqual(self.sent("actions/runs/7") + self.sent("actions/runs/7/cancel", options=("-X", "POST")),
+                         self.fake.calls())
+
+    def test_jobs_of_every_page(self):
+        jobs = [{"id": n} for n in range(230)]
+        for page in (1, 2, 3):
+            self.fake.answer("GET actions/runs/7/jobs?per_page=100&page=%d" % page,
+                             {"json": {"total_count": 230, "jobs": jobs[(page - 1) * 100:page * 100]}})
+        self.assertEqual((jobs, None), self.call(workflow.gh_jobs, 7))
+        self.assertEqual(self.sent(*("actions/runs/7/jobs?per_page=100&page=%d" % p for p in (1, 2, 3))),
+                         self.fake.calls())
+
+    def test_a_missing_page_is_an_error(self):
+        self.fake.answer("*page=1", {"json": {"total_count": 2, "jobs": [{"id": 1}]}})
+        self.fake.answer("*page=2", {"json": {"total_count": 2, "jobs": []}})
+        jobs, error = self.call(workflow.gh_jobs, 7)
+        self.assertIsNone(jobs)
+        self.assertIn("1 of 2", error)
+
+    def test_annotations_are_best_effort(self):
+        job = {"id": 5, "check_run_url": "https://ghe.example.com/api/v3/repos/octo/app/check-runs/55"}
+        self.fake.answer("GET check-runs/55/annotations", {"json": [{"message": "No runner."}, {"message": None}, 3]})
+        self.assertEqual(["No runner."], self.call(workflow.gh_annotations, job))
+        self.assertEqual(self.sent("check-runs/55/annotations"), self.fake.calls())
+        self.fake.answer("*", {"code": 1, "stderr": "boom"})
+        self.assertEqual([], self.call(workflow.gh_annotations, job))
+        self.assertEqual([], self.call(workflow.gh_annotations, {}))
+
+    def test_the_environment_stops_prompts_colours_and_notices(self):
+        with mock.patch.dict(os.environ, {"GH_FORCE_TTY": "1", "CLICOLOR_FORCE": "1"}), \
+                mock.patch.object(workflow, "run_limited", side_effect=OSError("stop")) as run:
+            self.call(workflow.gh_run, 7)
+        env = run.call_args[1]["env"]
+        self.assertEqual(["1", "1", "1"],
+                         [env[k] for k in ("GH_PROMPT_DISABLED", "NO_COLOR", "GH_NO_UPDATE_NOTIFIER")])
+        self.assertNotIn("GH_FORCE_TTY", env)
+        self.assertNotIn("CLICOLOR_FORCE", env)
+
+
+class ApiFailureTest(ApiTest):
+
+    def errors(self, timeout=60):
+        """The error of every call that returns one."""
+        results = [self.call(function, *args, timeout=timeout) for function, args in (
+            (workflow.gh_runs, ("ci.yml", "abc")), (workflow.gh_run, (7,)), (workflow.gh_jobs, (7,)))]
+        for value, _ in results:
+            self.assertIsNone(value)
+        return [error for _, error in results] + [self.call(workflow.gh_cancel, 7, timeout=timeout)]
+
+    def test_a_failing_gh(self):
+        self.fake.answer("*", {"code": 1, "stderr": "gh: Not Found (HTTP 404)"})
+        for error in self.errors():
+            self.assertIn("HTTP 404", error)
+
+    def test_a_hanging_gh(self):
+        self.fake.answer("*", {"sleep": 60})
+        for error in self.errors(timeout=1):
+            self.assertIn("timed out", error)
+
+    def test_a_missing_gh(self):
+        with mock.patch.object(workflow, "GH", NO_GH):
+            for error in self.errors():
+                self.assertIn(NO_GH[0], error)
+
+    def test_an_answer_that_is_not_the_expected_json(self):
+        for answer in ({"text": "<html>"}, {"text": ""}, {"json": []}, {"json": {"workflow_runs": [1], "jobs": 1}}):
+            self.fake.answer("GET *", answer)
+            for function, args in ((workflow.gh_runs, ("ci.yml", "abc")), (workflow.gh_run, (7,)),
+                                   (workflow.gh_jobs, (7,))):
+                value, error = self.call(function, *args)
+                self.assertIsNone(value, answer)
+                self.assertTrue(error, answer)
+
+    def test_one_failure_then_the_answer(self):
+        self.fake.answer("GET actions/runs/7", {"json": {"id": 7}}, fail=1)
+        self.assertIn("HTTP 502", self.call(workflow.gh_run, 7)[1])
+        self.assertEqual(({"id": 7}, None), self.call(workflow.gh_run, 7))
+
+
+class JobLogTest(ApiTest):
+
+    def log(self, text, log_from=None):
+        self.fake.answer("GET actions/jobs/5/logs", {"text": text})
+        return workflow.gh_job_log(self.root, self.repository, 5, log_from, 60)
+
+    def stamped(self, *lines):
+        return "\ufeff" + "".join("2026-12-24T10:11:12.1234567Z %s\r\n" % line for line in lines)
+
+    def coloured(self):
+        return self.stamped("setup", self.ESC + "[31;1mfailing tests:" + self.ESC + "[0m", "  test_a")
+
+    def test_a_coloured_log(self):
+        self.assertEqual("setup\nfailing tests:\n  test_a", self.log(self.coloured()))
+        self.assertEqual(self.sent("actions/jobs/5/logs", options=("--allow-escape-sequences",)), self.fake.calls())
+
+    def test_starts_at_the_first_match(self):
+        self.assertEqual("failing tests:\n  test_a", self.log(self.coloured(), "^failing"))
+        self.assertEqual("tests: 1\ntests: 2", self.log(self.stamped("ran tests: 1", "tests: 2"), "tests:"))
+
+    def test_the_last_200_lines_without_a_match(self):
+        text = self.stamped(*("line %d" % n for n in range(300)))
+        expected = "\n".join("line %d" % n for n in range(100, 300))
+        self.assertEqual(expected, self.log(text))
+        self.assertEqual(expected, self.log(text, "no such text"))
+
+    def test_an_unreadable_log_says_so(self):
+        for answer in ({"code": 1, "stderr": "gh: Not Found (HTTP 404)"}, {"text": ""}):
+            self.fake.answer("*", answer)
+            text = workflow.gh_job_log(self.root, self.repository, 5, None, 60)
+            self.assertIn("log of job 5 cannot be read", text)
+            self.assertEqual(1, len(text.splitlines()))
+
+
+class OldGhJobLogTest(ApiTest):
+
+    OLD = True
+
+    def test_a_coloured_log_without_the_flag(self):
+        self.fake.answer("GET actions/jobs/5/logs", {"text": "\x1b[32mok\x1b[0m\n"})
+        self.assertEqual("ok", workflow.gh_job_log(self.root, self.repository, 5, None, 60))
+        self.assertEqual(self.sent("actions/jobs/5/logs", options=("--allow-escape-sequences",))
+                         + self.sent("actions/jobs/5/logs"), self.fake.calls())
 
 
 if __name__ == "__main__":
