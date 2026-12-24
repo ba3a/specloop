@@ -42,7 +42,7 @@ Each person who agrees to push sets this in `config.local.json`:
 | `quality.github.workflow` | none | The workflow file name, for gates that do not set their own. |
 | `quality.github.startTimeoutSec` | `300` | Seconds to wait for GitHub to list the run. |
 | `quality.github.pollSec` | `15` | Seconds between two status requests. |
-| `quality.github.onUnavailable` | `"pause"` | When GitHub gives no result: `"pause"` pauses the run. `"local"` is accepted, and pauses the run too for now. |
+| `quality.github.onUnavailable` | `"pause"` | [When GitHub gives no result](#when-github-gives-no-result): `"pause"` pauses the run. `"local"` runs the `command` here. |
 
 ## Gate keys
 
@@ -138,13 +138,20 @@ With `failFast`, the first failing `block` gate, local or GitHub, ends the waiti
 |---|---|
 | At least one ran, and every one that ran succeeded | `pass` |
 | Any `failure` | `fail`, or `warn` at that level |
-| No failure, and any other conclusion | [broken](quality-gates.md#broken-gates) |
-| No job matches, or all matching jobs were skipped | broken |
-| No result: `gh` missing or failing, push refused, no run in time, a job that did not start, a time limit | broken |
-
-A broken gate pauses the run and uses no iteration. Its reason names the cause, with the annotations of a job that never started. A refused `branchPrefix` also makes the gate broken.
+| No failure, and any other conclusion | [no result](#when-github-gives-no-result) |
+| No job matches, or all matching jobs were skipped | no result |
+| Snapshot, push or lookup failed, `gh` missing, no run in time, a job that did not start, a time limit | no result |
 
 Each result records `ranOn` (`"local"` or `"github"`) and, for GitHub, `url`, the address of the run. The log `run/quality/<gate>.log` of a GitHub gate holds that address, the files that were left out of the snapshot because they were untracked before the run, the output of each failed job (from `logFrom`, else the last 200 lines) and the notes of the cleanup, such as a branch that was not deleted.
+
+## When GitHub gives no result
+
+`quality.github.onUnavailable` chooses what follows:
+
+- `"pause"` (default): the gate is [broken](quality-gates.md#broken-gates). The run pauses and uses no iteration. The reason names the cause, with the annotations of a job that never started.
+- `"local"`: the gate runs its `command` here after the waiting, in the time that is left. **It can start a very slow run without asking.** The result counts. The record has `ranOn` `"local"` and `githubReason`, and the log starts with that reason. If no time is left, or the command is broken, the gate is broken and the reason names both causes. A pass is reused only as a local pass, so the next Stop in a GitHub mode tries GitHub again.
+
+A missing consent, a project that is not a git work tree and a refused `branchPrefix` make the gate broken with both values.
 
 ## Validation
 

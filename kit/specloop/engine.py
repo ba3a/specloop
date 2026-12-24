@@ -3377,13 +3377,34 @@ def _github_gate_run(root, config, state, session, name, gate, decision, url, du
     return record, "\n".join(lines) + "\n"
 
 
+FALLBACK_OUTPUT = "[specloop] the command, run here:\n"
+
+
+def _fallback_gate_run(root, config, state, name, gate, tree, budget_left, unanswered, notes):
+    """(record, output) of a GitHub gate that got no result and runs its command here instead. `unanswered` is its
+    broken (record, output) and `notes` those of the session. A pass is stored under the local key."""
+    record, output = _local_gate_run(root, config, state, name, gate, tree, budget_left)
+    if record.get("reused"):
+        output = output.split(FALLBACK_OUTPUT, 1)[-1]  # not the reason of an earlier Stop
+    reason = unanswered[0]["reason"]
+    record["githubReason"] = reason
+    if record["result"] == "broken":
+        record["reason"] = "GitHub gave no result (%s), and the command gave none here: %s" % (reason, record["reason"])
+    output = "[specloop] GitHub gave no result: %s\n%s%s%s%s" % (reason, unanswered[1], notes, FALLBACK_OUTPUT, output)
+    write_gate_log(root, name, output.encode("utf-8", "replace"))
+    return record, output
+
+
 def _split_gate_runs(root, config, state, selected, remote, tree, budget):
     """The (record, output) pairs, in declared order, of a Stop on which the gates named in `remote` run on
-    GitHub and the others here, at the same time. A gate that the end of the Stop left without a result has no
-    pair. Also returns the record of the gate that broke first, or None."""
+    GitHub and the others here, at the same time. With onUnavailable "local", a GitHub gate without a result runs
+    here after the waiting. A gate that the end of the Stop left without a result has no pair. Also returns the record
+    of the gate that broke first, or None."""
     results: Any = {}
     broken: list = []
     unanswered: Any = {}  # the output of each GitHub gate without a result; its log waits for settle()
+    deferred: Any = {}  # the run of each GitHub gate without a result that runs here instead
+    session_notes = ""
     started = _clock()
 
     def add(name, run):
@@ -3434,6 +3455,9 @@ def _split_gate_runs(root, config, state, selected, remote, tree, budget):
                                _clock() - started)
         if keys[name] is not None:
             run[0]["key"] = keys[name]
+        if run[0]["result"] == "broken" and settings["onUnavailable"] == "local":
+            deferred[name] = run
+            return False
         if run[0]["result"] == "broken":
             unanswered[name] = run[1]
         else:
@@ -3462,8 +3486,17 @@ def _split_gate_runs(root, config, state, selected, remote, tree, budget):
         if session:
             notes = session.close()
             settle()  # before the notes, which are added to the logs
+            session_notes = "".join("[specloop] %s\n" % note for note in notes)
             for name, _ in needed if notes else ():
-                append_gate_log(root, name, "".join("[specloop] %s\n" % note for note in notes))
+                if name not in deferred:  # its fallback writes them at the top of its own log
+                    append_gate_log(root, name, session_notes)
+    # The session is closed, so the time that it kept for that is free.
+    for name, gate in selected:
+        if name in deferred:
+            if any(_ends_gates(config, run[0]) for run in results.values()):
+                break
+            add(name, _fallback_gate_run(root, config, state, name, gate, tree,
+                                         lambda: budget - (_clock() - started), deferred[name], session_notes))
     return finished()
 
 

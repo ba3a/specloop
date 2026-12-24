@@ -247,7 +247,7 @@ A gate is `broken` when it cannot give an answer, so neither the agent nor a ret
 - its [ratchet baseline](#existing-problems) cannot be measured, for any of the reasons above;
 - its definition is invalid when the Stop hook runs it. `/sl-go` validates the block (see [Validation](#validation)), but `config.json` or `config.local.json` may change afterwards. A gate that is not an object, or whose `phases` is not a list of phase names, counts in every phase that runs gates. An invalid key of the block itself, such as `failFast`, makes every gate of the phase broken, and a `quality` or `gates` value that is not an object pauses the run in every such phase.
 
-A gate that runs [on GitHub](github-gates.md#results) is broken when GitHub gives no result for it.
+A gate that runs [on GitHub](github-gates.md#results) is broken when GitHub gives no result for it, unless [`onUnavailable`](github-gates.md#when-github-gives-no-result) is `"local"`.
 
 Any other exit code is an ordinary failure, even when its cause is a missing plugin or a broken build script: a Gradle wrapper that exits 1 fails the gate, and the agent handles it.
 

@@ -1614,6 +1614,128 @@ class StopTest(SessionProject, GateProject):
         workflow.update_state(self.root, lambda s: s.update(
             qualityResults={name: {"result": "pass", "key": "old"} for name in names}))
 
+    def start_fallback(self, gates, **quality):
+        github = {"workflow": "ci.yml", "pollSec": 100, "onUnavailable": "local"}
+        self.start(gates, **dict({"github": github}, **quality))
+
+    def broken_gh(self):
+        self.fake.answer(self.RUNS, {"code": 1, "stderr": "gh: Server Error (HTTP 502)"})
+
+    def marking(self, code=0):
+        return "echo ran >> .claude/ran; exit %d" % code
+
+    def test_local_runs_the_command_when_gh_never_works(self):
+        self.broken_gh()
+        self.start_fallback({"g": self.remote_gate(command="echo from here")})
+        out = self.stop()
+        self.assertIn("quality gates passed: g", out["reason"])
+        result = self.results_of_gates()["g"]
+        self.assertEqual(("pass", "local"), (result["result"], result["ranOn"]))
+        self.assertIn("HTTP 502", result["githubReason"])
+        self.assertNotIn("url", result)
+        log = self.log("g")
+        self.assertTrue(log.startswith("[specloop] GitHub gave no result: "), log)
+        self.assertIn("HTTP 502", log.splitlines()[0])
+        self.assertIn("from here", log)
+
+    def test_local_fails_the_phase_when_gh_is_missing_and_the_command_fails(self):
+        self.start_fallback({"g": self.remote_gate(command="echo boom; exit 1")})
+        with mock.patch.object(workflow, "GH", NO_GH):
+            out = self.stop()
+        self.assertEqual("block", out["decision"])
+        self.assertIn("boom", out["reason"])
+        result = self.results_of_gates()["g"]
+        self.assertEqual(("fail", "local"), (result["result"], result["ranOn"]))
+        self.assertIn(NO_GH[0], result["githubReason"])
+
+    def test_local_runs_after_the_waiting_for_the_other_gates(self):
+        record = self.github_run(5, [job("a", "cancelled"), job("b", None)])
+        self.jobs(5, [job("a", "cancelled"), job("b", None)], [job("a", "cancelled"), job("b")])
+        self.runs([], [record])
+        self.start_fallback({"a": self.remote_gate("a", command="exit 0"), "b": self.remote_gate("b")})
+        self.stop()
+        results = self.results_of_gates()
+        self.assertEqual(("pass", "local"), (results["a"]["result"], results["a"]["ranOn"]))
+        self.assertIn("cancelled", results["a"]["githubReason"])
+        self.assertEqual(("pass", "github"), (results["b"]["result"], results["b"]["ranOn"]))
+        self.assertIn(record["html_url"], self.log("a"))
+
+    def test_local_does_not_run_after_a_failure_with_fail_fast(self):
+        record = self.github_run(5, [job("a", "cancelled"), job("b", "failure")], conclusion="failure")
+        self.runs([], [record])
+        self.fake.answer("GET actions/jobs/1/logs", {"text": "boom\n"})
+        self.start_fallback({"a": self.remote_gate("a", command=self.marking()), "b": self.remote_gate("b")},
+                            failFast=True)
+        self.stop()
+        self.assertFalse(self.exists(".claude/ran"))
+        self.assertNotIn("a", self.results_of_gates())
+
+    def assert_broken_for_both(self, cause):
+        self.assertEqual("paused", self.state()["status"])
+        result = self.results_of_gates()["g"]
+        self.assertEqual("broken", result["result"])
+        self.assertIn("HTTP 502", result["reason"])
+        self.assertIn(cause, result["reason"])
+
+    def test_local_with_no_time_left_is_broken_and_names_both_causes(self):
+        self.broken_gh()
+        self.start_fallback({"g": self.remote_gate(command=self.marking())})
+        with mock.patch.object(workflow, "_sleep", lambda seconds: self.clock.sleep(100000)):
+            self.stop()
+        self.assert_broken_for_both("is exhausted")
+        self.assertFalse(self.exists(".claude/ran"))
+
+    def test_local_with_a_broken_command_names_both_causes(self):
+        self.broken_gh()
+        self.start_fallback({"g": self.remote_gate(command="exit 127")})
+        self.stop()
+        self.assert_broken_for_both("command not found")
+
+    def test_pause_does_not_run_the_command(self):
+        self.broken_gh()
+        self.start({"g": self.remote_gate(command=self.marking())})
+        self.stop()
+        self.assertEqual("paused", self.state()["status"])
+        self.assertFalse(self.exists(".claude/ran"))
+
+    def test_missing_consent_stays_broken_with_local(self):
+        self.start_fallback({"g": self.remote_gate(command=self.marking())})
+        self.write_json("config.local.json", {})
+        self.stop()
+        self.assertEqual("paused", self.state()["status"])
+        self.assertFalse(self.exists(".claude/ran"))
+
+    def test_a_refused_prefix_stays_broken_with_local(self):
+        self.start_fallback({"g": self.remote_gate(command=self.marking())}, github={
+            "workflow": "ci.yml", "branchPrefix": "m", "onUnavailable": "local"})
+        self.run_git("branch", "-m", "ain")
+        self.stop()
+        self.assertIn("branchPrefix", self.results_of_gates()["g"]["reason"])
+        self.assertFalse(self.exists(".claude/ran"))
+
+    def test_a_fallback_pass_is_reused_here_but_not_as_a_github_pass(self):
+        self.broken_gh()
+        self.start_fallback({"g": self.remote_gate(command=self.marking())})
+        self.stop()
+        self.rerun()
+        result = self.results_of_gates()["g"]
+        self.assertEqual((True, "local"), (result["reused"], result["ranOn"]))
+        self.assertEqual(1, self.log("g").count("GitHub gave no result"))
+        self.assertEqual("ran\n", self.read(os.path.join(self.root, ".claude", "ran")))
+        self.github_passes()
+        self.rerun()
+        result = self.results_of_gates()["g"]
+        self.assertEqual(("github", None), (result["ranOn"], result.get("reused")))
+
+    def test_a_reused_fallback_pass_keeps_cleanup_notes_out_of_its_output(self):
+        self.runs([])  # pushed, then no run in time, so there is a branch to delete
+        self.start_fallback({"g": self.remote_gate(command="exit 0")})
+        with mock.patch.object(workflow, "delete_snapshot", lambda *args: "branch was not deleted"):
+            self.stop()
+            self.rerun()
+        self.assertTrue(self.results_of_gates()["g"]["reused"])
+        self.assertTrue(self.log("g").endswith("[specloop] the command, run here:\n"), self.log("g"))
+
     def test_fail_fast_cancels_the_run_and_keeps_earlier_results(self):
         record = self.github_run(5, [job("a", "failure"), job("b", None)])
         self.runs([], [record])
