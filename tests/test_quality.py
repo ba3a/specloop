@@ -366,10 +366,9 @@ class GithubErrorsTest(GithubProject):
         self.add_workflow("other.yaml")
         self.assertEqual([], self.errors(self.gate(github={"workflow": "other.yaml", "jobs": ["test (*)"],
                                                            "logFrom": "failing tests:"})))
-        for mode in ("local", "mixed", "github"):
-            self.assertEqual([], self.errors(self.gate(github={}), mode=mode, github={
-                "workflow": "ci.yml", "allowPush": True, "remote": "up", "branchPrefix": "me/ci-",
-                "startTimeoutSec": 1, "pollSec": 1, "onUnavailable": "local"}))
+        self.assertEqual([], self.errors(self.gate(github={}), github={
+            "workflow": "ci.yml", "allowPush": True, "remote": "up", "branchPrefix": "me/ci-",
+            "startTimeoutSec": 1, "pollSec": 1, "onUnavailable": "local"}))
 
     def test_github_null_on_a_gate_means_no_block(self):
         gates = {"g": {"command": "x {changed_files}", "github": None, "runOn": "local"}}
@@ -487,9 +486,10 @@ class GithubFingerprintTest(GithubProject):
         for gates, quality in ((self.gate(github={"workflow": "ci.yml", "jobs": ["a"]}), {}),
                                (self.gate(runOn="local"), {}),
                                (None, {"github": {"remote": "up"}}),
-                               (None, {"github": {"allowPush": True}}),
                                (None, {"github": {"workflow": "ci.yml"}})):
             self.assertNotEqual(base, self.fingerprint(gates, **quality), (gates, quality))
+        self.write_json("config.local.json", {"quality": {"github": {"allowPush": True}}})
+        self.assertNotEqual(base, self.fingerprint())
 
 
 class GitRequirementTest(QualityProject):

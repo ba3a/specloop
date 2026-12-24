@@ -51,7 +51,7 @@ Processes that a command leaves behind when it finishes in time, such as a build
 
 ## Personal configuration: config.local.json
 
-`config.json` is shared with your team through git. For settings that are yours alone, for example how you want updates handled, create `.claude/specloop/config.local.json`. It takes any key that `config.json` takes, with the same structure:
+`config.json` is shared with your team through git. For settings that are yours alone, for example how you want updates handled, create `.claude/specloop/config.local.json`. It takes any key that `config.json` takes, with the same structure. One key counts only here: `quality.github.allowPush`, the personal [consent to push](github-gates.md#consent).
 
 ```json
 { "update": { "mode": "auto" }, "maxIterations": 30 }

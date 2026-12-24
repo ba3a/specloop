@@ -2,7 +2,7 @@
 
 # GitHub gates
 
-A [quality gate](quality-gates.md) can be set to run on GitHub Actions instead of on your machine. This version only reads and validates the settings: every gate still runs its `command` locally, and nothing is pushed.
+A [quality gate](quality-gates.md) can be set to run on GitHub Actions instead of on your machine. This version reads and validates the settings, decides where each gate would run, and checks that a push is allowed and possible. Every gate still runs its `command` locally, and nothing is pushed.
 
 ## Configuration
 
@@ -36,7 +36,7 @@ Each person who agrees to push sets this in `config.local.json`:
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `quality.mode` | `"local"` | `"local"`: every gate runs its `command` here, whatever its `runOn` says. `"mixed"`: each gate runs where its `runOn` says. `"github"`: every gate with a `github` block runs there, the others here. |
-| `quality.github.allowPush` | `false` | Personal consent to push snapshots, set in `config.local.json`. |
+| `quality.github.allowPush` | `false` | [Personal consent](#consent) to push snapshots. It counts only in `config.local.json`. |
 | `quality.github.remote` | `"origin"` | The git remote that gets the snapshot. |
 | `quality.github.branchPrefix` | `"specloop-ci/"` | Start of the name of the temporary branch. |
 | `quality.github.workflow` | none | The workflow file name, for gates that do not set their own. |
@@ -55,6 +55,29 @@ Each person who agrees to push sets this in `config.local.json`:
 | `github.workflow` | `quality.github.workflow` | The workflow file name. |
 | `github.jobs` | all jobs | Glob patterns of the job names that count. |
 | `github.logFrom` | none | A regular expression; the reported log starts at its first match. |
+
+## Modes and precedence
+
+| Mode | A gate with a `github` block and `runOn: "github"` | A gate with a `github` block and `runOn: "local"` | A gate without a `github` block |
+|------|------|------|------|
+| `"local"` | local | local | local |
+| `"mixed"` | GitHub | local | local |
+| `"github"` | GitHub | GitHub | local |
+
+The mode comes from the first of these that sets it: the choice stored for the current run (`qualityMode` in `state.json`, while the run is active, paused or stalled), `config.local.json`, `config.json`, `defaults.json`.
+
+## Consent
+
+A snapshot contains unfinished work and unmerged commits, and is public in a public repository. So consent is personal: `quality.github.allowPush` counts only in `config.local.json`. `true` in `config.json` gives no consent.
+
+When the mode sends a gate to GitHub, `/sl-go` refuses to start and `/sl-quality` lists an error, one for each of these problems:
+
+- `allowPush` is not `true` in `config.local.json`;
+- the `gh` program is not on `PATH`;
+- the project is not a git work tree;
+- `quality.github.remote` is not a configured remote.
+
+The Stop hook checks the consent and the work tree again, and a gate that lacks one of them is [broken](quality-gates.md#broken-gates).
 
 ## Validation
 

@@ -159,9 +159,23 @@ def _read_local_config(root):
     return data
 
 
+def _apply_push_consent(config, local):
+    """Take quality.github.allowPush from config.local.json alone: a shared file cannot consent for a person."""
+    github = quality_block(config).get("github")
+    if not isinstance(github, dict):
+        return
+    own = quality_block(local).get("github")
+    if isinstance(own, dict) and "allowPush" in own:
+        github["allowPush"] = own["allowPush"]
+    elif isinstance(github.get("allowPush", False), bool):  # another type stays, so that validation reports it
+        github["allowPush"] = False
+
+
 def load_config(root):
     config = deep_merge(_read_json(_path(root, "defaults.json")), _read_json(_path(root, "config.json")))
-    config = deep_merge(config, _read_local_config(root))
+    local = _read_local_config(root)
+    config = deep_merge(config, local)
+    _apply_push_consent(config, local)
     # Phases explicitly set to null in config.json or config.local.json are removed.
     agents = config.get("agents")
     if isinstance(agents, dict) and isinstance(agents.get("tiers"), dict):
@@ -1620,6 +1634,7 @@ GATE_KEYS = ("command", "phases", "steps", "level", "timeoutSec", "hint", "passE
 QUALITY_GITHUB_KEYS = ("allowPush", "remote", "branchPrefix", "workflow", "startTimeoutSec", "pollSec",
                        "onUnavailable")
 GATE_GITHUB_KEYS = ("workflow", "jobs", "logFrom")
+GH = ["gh"]  # The GitHub CLI command of GitHub gates; tests point it elsewhere.
 # The `quality.github` block of defaults.json. The fingerprint leaves out the keys that still hold these values.
 GITHUB_DEFAULTS = {"allowPush": False, "remote": "origin", "branchPrefix": "specloop-ci/", "startTimeoutSec": 300,
                    "pollSec": 15, "onUnavailable": "pause"}
@@ -1871,10 +1886,69 @@ def is_git_work_tree(root, config):
     return ok and out == "true"
 
 
-def validate_quality(root, config):
+def effective_mode(root, config, state=None):
+    """(mode, source) of the quality mode: the run's own choice while it is running, then the layered
+    configuration. The source is the file that decides. A value that is no mode counts as "local"."""
+    state = state or {}
+    chosen = state.get("qualityMode")
+    if state.get("status") in RUNNING_STATUSES and chosen in QUALITY_MODES:
+        return chosen, "state.json"
+    source = "defaults.json"
+    if "mode" in quality_block(_read_local_config(root)):
+        source = "config.local.json"
+    elif "mode" in quality_block(_read_json_tolerant(_path(root, "config.json"))):
+        source = "config.json"
+    mode = quality_block(config).get("mode")
+    return (mode if mode in QUALITY_MODES else "local"), source
+
+
+def gate_place(gate, mode):
+    """Where a gate runs in a mode: "github" or "local"."""
+    if not (isinstance(gate, dict) and isinstance(gate.get("github"), dict)):
+        return "local"
+    if mode == "github" or (mode == "mixed" and gate.get("runOn") == "github"):
+        return "github"
+    return "local"
+
+
+def _consent_errors(root, config, names, mode, source):
+    """The error when a person has not agreed to push snapshots, which the named gates need."""
+    github = quality_block(config).get("github")
+    if isinstance(github, dict) and github.get("allowPush") is True:
+        return []
+    text = ("%s: running on GitHub (mode \"%s\", from %s) needs quality.github.allowPush true in %s. The pushed "
+            "snapshots contain unfinished work and unmerged commits, and are public in a public repository."
+            % (", ".join("quality.gates.%s" % n for n in names), mode, source, _rel("config.local.json")))
+    shared = quality_block(_read_json_tolerant(_path(root, "config.json"))).get("github")
+    if isinstance(shared, dict) and shared.get("allowPush") is True:
+        text += " allowPush in %s gives no consent." % _rel("config.json")
+    return [text]
+
+
+def _work_tree_errors(names):
+    return ["%s: running on GitHub needs a git work tree, but the project is not one"
+            % ", ".join("quality.gates.%s" % n for n in names)]
+
+
+def _push_errors(root, config, names, mode, source):
+    """What the named gates lack to run on GitHub, one error per problem."""
+    errors = _consent_errors(root, config, names, mode, source)
+    if not shutil.which(GH[0]):
+        errors.append("running a gate on GitHub needs the GitHub CLI: %s is not on PATH" % GH[0])
+    if not is_git_work_tree(root, config):
+        return errors + _work_tree_errors(names)
+    github = quality_block(config).get("github")
+    remote = github.get("remote") if isinstance(github, dict) else None
+    usable = isinstance(remote, str) and remote and not remote.startswith("-")  # validation reports the others
+    if usable and not git(root, config, "remote", "get-url", remote)[0]:
+        errors.append("quality.github.remote %r is not a configured git remote" % remote)
+    return errors
+
+
+def validate_quality(root, config, state=None):
     """Validate the merged `quality` block. Return a list of error strings (empty means valid); never raises."""
     try:
-        return _validate_quality(root, config)
+        return _validate_quality(root, config, state)
     except Exception as e:  # validation must never break a hook or a command
         return ["quality could not be validated: %s" % (str(e) or e.__class__.__name__)]
 
@@ -2133,7 +2207,7 @@ def _git_errors(names):
             "but the project is not one" % name for name in names]
 
 
-def _validate_quality(root, config):
+def _validate_quality(root, config, state):
     if not isinstance(config, dict) or "quality" not in config:
         return []
     block = config["quality"]
@@ -2152,10 +2226,14 @@ def _validate_quality(root, config):
             git_users.append(name)
     if git_users and not is_git_work_tree(root, config):
         errors.extend(_git_errors(git_users))
+    mode, source = effective_mode(root, config, state)
+    pushed = [name for name, gate in quality_gates(config).items() if gate_place(gate, mode) == "github"]
+    if pushed:
+        errors.extend(_push_errors(root, config, pushed, mode, source))
     return errors
 
 
-def gate_definition_errors(root, config, selected):
+def gate_definition_errors(root, config, selected, state=None):
     """{name: errors} for the selected gates whose definition is invalid now. The config may have changed since
     /sl-go validated it, so the Stop hook checks again; errors of the block's own keys count for every gate.
     Never raises."""
@@ -2174,6 +2252,14 @@ def gate_definition_errors(root, config, selected):
         if git_users and not is_git_work_tree(root, config):
             for name, error in zip(git_users, _git_errors(git_users)):
                 problems.setdefault(name, []).append(error)
+        mode, source = effective_mode(root, config, state)
+        pushed = [name for name, gate in selected if gate_place(gate, mode) == "github"]
+        if pushed:
+            errors = _consent_errors(root, config, pushed, mode, source)
+            if not is_git_work_tree(root, config):
+                errors += _work_tree_errors(pushed)
+            for name in pushed if errors else ():
+                problems.setdefault(name, []).extend(errors)
         return problems
     except Exception as e:  # validation must never break a hook
         reason = "could not be validated: %s" % (str(e) or e.__class__.__name__)
@@ -3078,7 +3164,7 @@ def measure_baselines(root, config, state, outcome):
     have = baseline_values(state)
     pending = [(name, gate) for name, gate in quality_gates(config).items()
                if is_ratchet_gate(config, gate) and _metric_number(have.get(name)) is None]
-    invalid = gate_definition_errors(root, config, pending) if pending else {}
+    invalid = gate_definition_errors(root, config, pending, state) if pending else {}
     pending = [(name, gate) for name, gate in pending if name not in invalid]  # run as broken in implement
     if not pending:
         return outcome
@@ -3190,7 +3276,7 @@ def run_quality_gates(root, config, state, outcome):
     selected = selected_gates(config, state)
     if not selected:
         return outcome
-    invalid = gate_definition_errors(root, config, selected)
+    invalid = gate_definition_errors(root, config, selected, state)
     if invalid:
         records = [invalid_gate_record(root, state, name, errors) for name, errors in invalid.items()]
         return broken_outcome(records, {"gate": records[0]["name"], "reason": records[0]["reason"]})
@@ -4257,7 +4343,7 @@ def cmd_go(root):
     if state["status"] == "done":
         return "Workflow already done. Run %s and %s to start a new one." % (
             cmd_name(config, "reset"), cmd_name(config, "spec"))
-    errors = validate_quality(root, config)
+    errors = validate_quality(root, config, state)
     if errors:
         return quality_errors_message(config, errors)
     errors = validate_config(config)
@@ -4710,7 +4796,7 @@ def quality_overview(root, config):
         state = {}
     lines = quality_list_lines(root, config, state)
     reason = unreadable_quality(config)
-    errors = validate_quality(root, config)
+    errors = validate_quality(root, config, state)
     if errors:
         lines += ["", "Configuration errors:"] + ["- " + e for e in errors]
     if not reason:
@@ -4899,7 +4985,7 @@ def quality_run(root, config, args):
     except Exception:  # an unreadable state must not stop a gate from being tried
         state = {}
     selected = [(name, gate) for name, gate in gates.items() if not args or name in args]
-    invalid = gate_definition_errors(root, config, selected)
+    invalid = gate_definition_errors(root, config, selected, state)
     budget, started = quality_budget(root, config), _clock()
     runs = []
     for name, gate in selected:
