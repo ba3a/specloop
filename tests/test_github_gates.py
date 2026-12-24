@@ -5,11 +5,13 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import gitfixture
 from test_quality import KIT, GateProject, GithubProject, workflow
 
 FAKE_GH = [sys.executable, "fake_gh.py"]
@@ -566,6 +568,210 @@ class TreeKeyTest(SnapshotProject):
         self.write("a.txt", "bbbb\n")
         os.utime(path, stamp)
         self.assertNotEqual(key, workflow.tree_key(self.root, self.config()))
+
+
+class BranchProject(SnapshotProject):
+    """A repository on branch main whose origin, a GitHub URL, is a bare local repository."""
+
+    URL = "https://github.com/octo/app.git"
+    PREFIX = "refs/heads/specloop-ci/"
+
+    def setUp(self):
+        super().setUp()
+        self.outside = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.outside, onerror=gitfixture._force_remove)
+        self.bare = self.make_bare("remote.git")
+        self.run_git("symbolic-ref", "HEAD", "refs/heads/main")
+        self.write(".gitignore", ".claude/\n")
+        self.commit_all("a.txt")
+        self.run_git("remote", "add", "origin", self.URL)
+        self.run_git("config", "url.%s.insteadOf" % self.bare, self.URL)
+        self.run_git("push", "-q", "origin", "main")
+        self.commit = workflow.snapshot_commit(self.root, self.config(), {})[0]
+        self.head = self.run_git("rev-parse", "HEAD").strip()
+
+    def make_bare(self, name):
+        path = os.path.join(self.outside, name).replace(os.sep, "/")
+        self.run_git("init", "-q", "--bare", path)
+        self.run_git("-C", path, "symbolic-ref", "HEAD", "refs/heads/main")
+        return path
+
+    def refs(self, repository=None):
+        out = self.run_git("-C", repository or self.bare, "for-each-ref", "--format=%(refname) %(objectname)")
+        return dict(line.split() for line in out.splitlines())
+
+    def target(self, state=None, **github):
+        config = self.config()
+        config["quality"]["github"].update(github)
+        return workflow.snapshot_target(self.root, config, state or {}, 60)
+
+    def push(self, target=None, commit=None):
+        workflow.push_snapshot(self.root, self.config(), target or self.target(), commit or self.commit, 60)
+
+    def delete(self, target):
+        return workflow.delete_snapshot(self.root, self.config(), target, self.commit, 60)
+
+    def record_pushes(self):
+        """Install a pre-push hook; return a function that reads the (local id, remote ref) it was given."""
+        log = os.path.join(self.outside, "pushes.log").replace(os.sep, "/")
+        hook = os.path.join(self.root, ".git", "hooks", "pre-push")
+        self.write(".git/hooks/pre-push", '#!/bin/sh\ncat >> "%s"\n' % log)
+        os.chmod(hook, 0o755)
+
+        def read():
+            if not os.path.exists(log):
+                return []
+            with open(log) as f:
+                return [(line.split()[1], line.split()[2]) for line in f]
+        return read
+
+
+class SnapshotBranchTest(BranchProject):
+
+    def test_only_the_temporary_branch_changes(self):
+        self.run_git("tag", "-a", "-m", "v1", "v1")
+        self.run_git("config", "push.followTags", "true")
+        remote, local = self.refs(), self.run_git("for-each-ref", "refs/heads")
+        target = self.target()
+        self.assertEqual(("origin", self.PREFIX + "main", None), (target.remote, target.ref, target.sha))
+        self.push(target)
+        self.assertEqual(dict(remote, **{self.PREFIX + "main": self.commit}), self.refs())
+        self.assertEqual(local, self.run_git("for-each-ref", "refs/heads"))
+
+    def test_a_branch_with_another_commit_is_overwritten(self):
+        self.run_git("push", "-q", "origin", "HEAD:" + self.PREFIX + "main")
+        reads = self.record_pushes()
+        target = self.target()
+        self.assertEqual(self.head, target.sha)
+        self.push(target)
+        self.assertEqual(self.commit, self.refs()[self.PREFIX + "main"])
+        self.assertEqual([(self.commit, self.PREFIX + "main")], reads())
+
+    def test_the_same_commit_is_deleted_and_pushed_again(self):
+        self.push()
+        reads = self.record_pushes()
+        target = self.target()
+        self.assertEqual(self.commit, target.sha)
+        self.push(target)
+        self.assertEqual(self.commit, self.refs()[self.PREFIX + "main"])
+        self.assertEqual([("0" * 40, self.PREFIX + "main"), (self.commit, self.PREFIX + "main")], reads())
+
+    def test_delete_only_our_commit(self):
+        self.push()
+        target = self.target()
+        self.assertIsNone(self.delete(target))
+        self.assertNotIn(self.PREFIX + "main", self.refs())
+        self.run_git("push", "-q", "origin", "HEAD:" + self.PREFIX + "main")
+        self.assertIn(self.PREFIX + "main", self.delete(target))
+        self.assertEqual(self.head, self.refs()[self.PREFIX + "main"])
+
+    def test_refusals_come_before_any_push(self):
+        self.run_git("push", "-q", "origin", "main:trunk")
+        self.run_git("-C", self.bare, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        reads = self.record_pushes()
+        remote = self.refs()
+        cases = (({}, ""),
+                 ({}, "a..b/"),
+                 ({}, "tru"),  # on branch nk: the default branch
+                 ({"branch": "xnk"}, "x"))  # the run's branch
+        self.run_git("checkout", "-q", "-b", "nk")
+        for state, prefix in cases:
+            with self.assertRaises(workflow.RefusedPrefix, msg=prefix):
+                self.target(state, branchPrefix=prefix)
+        with mock.patch.object(workflow, "branch_ref_slug", return_value=""):
+            with self.assertRaises(workflow.RefusedPrefix):  # the current branch
+                self.target(branchPrefix="nk")
+        self.assertEqual(([], remote), (reads(), self.refs()))
+
+    def test_no_default_branch_gives_no_result(self):
+        self.run_git("-C", self.bare, "symbolic-ref", "HEAD", "refs/heads/gone")
+        with self.assertRaises(workflow.NoResult) as caught:
+            self.target()
+        self.assertIn("default branch", caught.exception.reason)
+
+    def test_an_unreachable_remote_gives_no_result(self):
+        with self.assertRaises(workflow.NoResult) as caught:
+            self.target(remote="nowhere")
+        self.assertIn("nowhere", caught.exception.reason)
+
+    def test_a_rejected_push_gives_no_result(self):
+        target = self.target()
+        self.write(".git/hooks/pre-push", "#!/bin/sh\necho rejected-by-hook\nexit 1\n")
+        os.chmod(os.path.join(self.root, ".git", "hooks", "pre-push"), 0o755)
+        with self.assertRaises(workflow.NoResult) as caught:
+            self.push(target)
+        self.assertIn("rejected-by-hook", caught.exception.reason)
+
+    def test_a_push_url_is_the_repository_that_is_read(self):
+        other = self.make_bare("upstream.git")
+        self.run_git("config", "remote.origin.url", other)
+        self.run_git("config", "remote.origin.pushurl", self.URL)
+        self.push()
+        self.assertEqual(self.commit, self.target().sha)
+        self.assertEqual({}, self.refs(other))
+        self.run_git("config", "--add", "remote.origin.pushurl", other)
+        with self.assertRaises(workflow.NoResult) as caught:
+            self.target()
+        self.assertIn("several push URLs", caught.exception.reason)
+
+    def test_names_that_the_slug_does_not_keep(self):
+        def slug(branch):
+            self.run_git("checkout", "-q", "-B", branch)
+            return self.target().ref[len(self.PREFIX):]
+
+        self.assertEqual("feature-x1", slug("feature/x1"))
+        for branch, start in (("Fix_1", "fix-1-"), ("\u65e5", "")):
+            self.assertRegex(slug(branch), "^%s[0-9a-f]{8}$" % start)
+        long = ["a" * 50 + end for end in ("b", "c")]
+        first, second = [slug(branch) for branch in long]
+        self.assertNotEqual(first, second)
+        self.assertRegex(first, "^a{50}-[0-9a-f]{8}$")
+
+    def test_detached_head_uses_the_commit(self):
+        self.run_git("checkout", "-q", "--detach")
+        self.assertEqual(self.PREFIX + self.run_git("rev-parse", "--short", "HEAD").strip(), self.target().ref)
+
+    def test_every_call_is_bounded_and_never_prompts(self):
+        with mock.patch.object(workflow, "run_limited", wraps=workflow.run_limited) as run:
+            target = workflow.snapshot_target(self.root, self.config(), {}, 41)
+            workflow.push_snapshot(self.root, self.config(), target, self.commit, 41)
+            workflow.delete_snapshot(self.root, self.config(), target, self.commit, 41)
+            workflow.github_repository(self.root, self.config(), "origin", 41)
+        self.assertTrue(run.call_args_list)
+        for args, kwargs in run.call_args_list:
+            env = kwargs["env"]
+            self.assertEqual((41, "0", "never"),
+                             (args[1], env["GIT_TERMINAL_PROMPT"], env["GCM_INTERACTIVE"]), args[0])
+
+
+class RepositoryNameTest(BranchProject):
+
+    def name(self, url):
+        self.run_git("config", "remote.origin.url", url)
+        return workflow.github_repository(self.root, self.config(), "origin", 60)
+
+    def test_accepted_urls(self):
+        for url in ("https://github.com/octo/app.git", "https://me:secret@github.com/octo/app",
+                    "ssh://git@github.com/octo/app.git", "ssh://git@github.com:22/octo/app/",
+                    "git@github.com:octo/app.git", "github.com:octo/app"):
+            self.assertEqual("github.com/octo/app", self.name(url), url)
+
+    def test_a_rewritten_push_url_falls_back_to_the_configured_one(self):
+        self.assertEqual("github.com/octo/app", self.name(self.URL))
+        self.run_git("config", "remote.origin.pushurl", "git@ghe.example.com:team/tool.git")
+        self.assertEqual("ghe.example.com/team/tool", self.name(self.URL))
+
+    def test_an_alias_is_expanded(self):
+        self.run_git("config", "url.https://github.com/.insteadOf", "gh:")
+        self.assertEqual("github.com/octo/app", self.name("gh:octo/app"))
+
+    def test_other_urls_give_a_reason_without_the_password(self):
+        for url in (self.bare, "C:/repos/app.git", "http://github.com/octo/app", "https://github.com/octo",
+                    "https://me:secret@github.com/a/b/c", "git@github.com:../app", "file:///srv/octo/app"):
+            with self.assertRaises(workflow.NoResult, msg=url) as caught:
+                self.name(url)
+            self.assertIn("host/owner/repo", caught.exception.reason)
+            self.assertNotIn("secret", caught.exception.reason)
 
 
 if __name__ == "__main__":

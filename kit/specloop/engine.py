@@ -108,6 +108,15 @@ class NoResult(Exception):
         self.reason = reason
 
 
+class RefusedPrefix(Exception):
+    """quality.github.branchPrefix gives a temporary branch that may not be pushed, and `reason` says why. Unlike
+    NoResult, no fallback applies."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class Unchanged(Exception):
     """Raised inside update_state: leave the state as it is and return `value`."""
 
@@ -3475,12 +3484,13 @@ def record_baseline(state, measured):
 
 # --- feature mode ----------------------------------------------------------------
 
-def git(root, config, *args, raw=False, env=None):
-    """Run git with feature.gitTimeoutSec, in `env` or else the engine's environment. Return (ok, output); never
-    raises."""
+def git(root, config, *args, raw=False, env=None, timeout=None):
+    """Run git for `timeout` seconds, by default feature.gitTimeoutSec, in `env` or else the engine's environment.
+    Return (ok, output); never raises."""
+    if timeout is None:
+        timeout = config.get("feature", {}).get("gitTimeoutSec", 60)
     try:
-        proc = run_limited(["git"] + list(args), config.get("feature", {}).get("gitTimeoutSec", 60),
-                           cwd=root, env=env, merge_stderr=True)
+        proc = run_limited(["git"] + list(args), timeout, cwd=root, env=env, merge_stderr=True)
     except OSError as e:
         return False, "git could not be run: %s" % e
     if proc.timed_out:
@@ -3799,6 +3809,123 @@ def snapshot_commit(root, config, state):
     commit = run(top, "-c", "i18n.commitEncoding=utf-8", "commit-tree", "--no-gpg-sign", tree, "-p", "HEAD",
                  "-m", SNAPSHOT_MESSAGE, env=env)
     return commit, left_out
+
+
+# The temporary branch on the remote: `ref` in full, and `sha`, the commit it pointed to (None when it did not
+# exist). `url` is what git is given to read the repository that a push goes to.
+SnapshotTarget = collections.namedtuple("SnapshotTarget", "remote url ref sha")
+# host/owner/repo of an https, ssh or scp-like URL. The host needs a dot, so that a drive letter is not one.
+_HOST = r"(?P<host>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)"
+_REPOSITORY = r"(?P<owner>[A-Za-z0-9._-]+)/(?P<repo>[A-Za-z0-9._-]+?)(?:\.git)?/?"
+REPOSITORY_URLS = tuple(re.compile(start + _REPOSITORY) for start in (
+    r"(?:https|ssh)://(?:[^/]*@)?" + _HOST + r"(?::\d+)?/",
+    r"(?:[A-Za-z0-9._-]+@)?" + _HOST + ":"))
+
+
+def _network_git(root, config, timeout, *args):
+    """git() for the calls around a push: `timeout` seconds, and never a prompt for credentials."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+    return git(root, config, *args, env=env, timeout=timeout)
+
+
+def _without_credentials(text):
+    return re.sub(r"(?<=://)[^/\s]*@", "", text)
+
+
+def _checked_git(root, config, timeout, *args):
+    """_network_git that returns the output, and raises NoResult when git fails."""
+    ok, out = _network_git(root, config, timeout, *args)
+    if not ok:
+        raise NoResult(_without_credentials("git %s failed: %s" % (" ".join(args), out)))
+    return out
+
+
+def branch_ref_slug(branch):
+    """The slug of `branch`, with a hash of the name when the slug alone does not stand for all of it."""
+    slug = _slugify(branch)
+    if slug == branch.replace("/", "-"):
+        return slug
+    digest = hashlib.sha256(branch.encode("utf-8")).hexdigest()[:8]
+    return "%s-%s" % (slug, digest) if slug else digest
+
+
+def snapshot_target(root, config, state, timeout):
+    """Where the snapshot of the current branch goes, checked before anything is pushed. Raises RefusedPrefix,
+    or NoResult when the remote cannot be read or does not name its default branch."""
+    github = dict(GITHUB_DEFAULTS, **quality_block(config).get("github", {}))
+    remote, prefix = github["remote"], github["branchPrefix"]
+    if not prefix:
+        raise RefusedPrefix("quality.github.branchPrefix is empty")
+    ok, head = _network_git(root, config, timeout, "symbolic-ref", "-q", "HEAD")
+    current = head[len("refs/heads/"):] if ok and head.startswith("refs/heads/") else None
+    name = branch_ref_slug(current) if current else _checked_git(root, config, timeout, "rev-parse", "--short", "HEAD")
+    ref = "refs/heads/" + prefix + name
+
+    def refuse(why):
+        raise RefusedPrefix("quality.github.branchPrefix %r gives the branch %s, %s" % (prefix, prefix + name, why))
+
+    if not _network_git(root, config, timeout, "check-ref-format", ref)[0]:
+        refuse("which is not a valid git branch name")
+    for branch, label in ((current, "current"), (state.get("branch"), "run's")):
+        if branch and ref == "refs/heads/" + branch:
+            refuse("which is the %s branch" % label)
+
+    # A push can go elsewhere than a fetch (pushurl), and it is the pushed repository that matters.
+    urls = _checked_git(root, config, timeout, "remote", "get-url", "--push", "--all", remote).splitlines()
+    if len(urls) != 1:
+        raise NoResult("the remote %s has several push URLs" % remote)
+    url = remote if _checked_git(root, config, timeout, "remote", "get-url", remote) == urls[0] else urls[0]
+    default, sha = None, None
+    for line in _checked_git(root, config, timeout, "ls-remote", "--symref", url, "HEAD", ref).splitlines():
+        value, _, listed = line.partition("\t")
+        if listed == "HEAD" and value.startswith("ref: "):
+            default = value[len("ref: "):]
+        elif listed == ref:
+            sha = value
+    if default is None:
+        raise NoResult("the default branch of the remote %s cannot be determined, so nothing is pushed" % remote)
+    if ref == default:
+        refuse("which is the default branch of the remote %s" % remote)
+    return SnapshotTarget(remote, url, ref, sha)
+
+
+def delete_snapshot(root, config, target, commit, timeout):
+    """Delete the temporary branch only while it points to `commit`. Return None, or a note when it stays."""
+    ok, out = _network_git(root, config, timeout, "push", "--no-follow-tags", "--no-recurse-submodules",
+                           "--force-with-lease=%s:%s" % (target.ref, commit), target.remote, ":" + target.ref)
+    if ok:
+        return None
+    return _without_credentials("%s on %s was not deleted: %s" % (target.ref, target.remote, out))
+
+
+def push_snapshot(root, config, target, commit, timeout):
+    """Point the temporary branch of `target`, from snapshot_target, to `commit`, so that a run starts. The
+    project's pre-push hook runs. Raises NoResult."""
+    if target.sha == commit:  # a push of the same commit would start nothing
+        note = delete_snapshot(root, config, target, commit, timeout)
+        if note:
+            raise NoResult(note)
+    _checked_git(root, config, timeout, "push", "--force", "--no-follow-tags", "--no-recurse-submodules",
+                 target.remote, "%s:%s" % (commit, target.ref))
+
+
+def github_repository(root, config, remote, timeout):
+    """host/owner/repo of the repository that a push to `remote` goes to, for gh. The URL after git's rewrites
+    comes first, then the configured one. Raises NoResult."""
+    url = _checked_git(root, config, timeout, "remote", "get-url", "--push", remote)
+    urls = [url]
+    for key in ("pushurl", "url"):
+        ok, raw = _network_git(root, config, timeout, "config", "--get", "remote.%s.%s" % (remote, key))
+        if ok:
+            urls.append(raw)
+            break
+    for candidate in urls:
+        for pattern in REPOSITORY_URLS:
+            match = pattern.fullmatch(candidate)
+            if match and not {match.group("owner"), match.group("repo")} & {".", ".."}:
+                return "%s/%s/%s" % match.group("host", "owner", "repo")
+    raise NoResult("the URL of the remote %s does not name a repository as host/owner/repo (https, ssh or "
+                   "user@host:owner/repo): %s" % (remote, _without_credentials(url)))
 
 
 def commit_step(root, config, state):

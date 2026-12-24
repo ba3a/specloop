@@ -96,6 +96,16 @@ GitHub gets a snapshot: a commit on top of `HEAD` that holds what the [step comm
 
 The author, committer and message are fixed, and the dates are those of `HEAD`. So the same content on the same `HEAD` gives the same commit id, and the snapshot does not show your git identity.
 
+## Temporary branch
+
+The snapshot is pushed to one branch: `branchPrefix` plus the current branch name in lower case, with `-` for other characters. When more than `/` had to change, or the name was cut at 50 characters, a short hash of the name is added. With a detached `HEAD` the short commit id is used. Nothing else is pushed, no tags and no submodules.
+
+Before a push, specloop reads the repository that the push goes to. The push is refused, and the gate is broken, when `branchPrefix` is empty, does not give a valid branch name, or gives the current branch, the run's branch or the remote's default branch. Without a known default branch, or with several push URLs, nothing is pushed.
+
+The push runs your `pre-push` hook, because Git LFS needs it. git never prompts for credentials. When the branch already points to the snapshot, it is deleted first, because a push of the same commit starts no run. The branch is deleted only while it points to the pushed commit.
+
+The repository for `gh` comes from the push URL of the remote. It must be an `https`, `ssh` or `user@host:owner/repo` URL.
+
 ## Validation
 
 `/sl-go` and the Stop hook check these settings with the rest of the [quality block](quality-gates.md#validation). They refuse:
