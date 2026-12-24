@@ -4,9 +4,11 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-25
+
 ### Added
 
-- GitHub gates: a quality gate can run on GitHub Actions. specloop pushes only with your consent, and then only to a temporary branch. The guide covers setup, consent, cost and troubleshooting. See [GitHub gates](docs/github-gates.md).
+- GitHub gates: a quality gate can run on GitHub Actions. specloop pushes only with your consent, and then only to a temporary branch. The guide covers setup, consent, cost and troubleshooting. Not yet verified against a real GitHub repository. See [GitHub gates](docs/github-gates.md).
 - Configuration keys for these gates: `quality.mode`, `quality.github`, and the gate keys `runOn` and `github`. `/sl-go` and the Stop hook validate them.
 - The Stop hook runs the gates that the mode sends to GitHub: it pushes a snapshot to a temporary branch, runs the local gates meanwhile and reads the results. No result pauses the run by default. Each gate result records `ranOn` and, for GitHub, `url`. See [Running and waiting](docs/github-gates.md#running-and-waiting).
 - With `quality.github.onUnavailable` `"local"`, a gate that gets no result from GitHub runs its `command` locally, and its record keeps the reason. See [When GitHub gives no result](docs/github-gates.md#when-github-gives-no-result).
