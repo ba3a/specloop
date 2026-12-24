@@ -1,5 +1,6 @@
 """Tests for GitHub gates: the effective mode, where a gate runs, and the consent and tools a start needs."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -1439,6 +1440,288 @@ class SessionCancelTest(SessionProject):
             notes = session.close()
         self.assertIn("odd", " ".join(notes))
         self.assertIn("worse", " ".join(notes))
+
+
+class StopTest(SessionProject, GateProject):
+    """GitHub gates through the Stop hook, in single mode."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_json("config.local.json", CONSENT)
+        self.reads = self.record_pushes()
+
+    def start(self, gates, **quality):
+        self.configure(gates, dict({"mode": "mixed", "github": {"workflow": "ci.yml", "pollSec": 100}}, **quality))
+        self.start_implement()
+
+    def remote_gate(self, jobs="a", **keys):
+        return dict({"command": "exit 1", "runOn": "github", "github": {"jobs": [jobs]}}, **keys)
+
+    def stop(self):
+        return workflow.handle_stop(self.root, {})
+
+    def results_of_gates(self):
+        return self.state()["qualityResults"]
+
+    def github_passes(self, *jobs):
+        record = self.github_run(5, [job(name) for name in jobs or "a"], conclusion="success")
+        self.runs([], [record])
+        return record
+
+    def log(self, name):
+        return self.read(self.run_path("quality", name + ".log"))
+
+    def pushed(self):
+        return [local for local, _ in self.reads() if local != "0" * 40]
+
+    def test_a_local_gate_runs_while_github_runs_and_results_keep_the_declared_order(self):
+        record = self.github_passes()
+        seen = "git -C '%s' rev-parse -q --verify %s" % (self.bare, self.BRANCH)
+        self.start({"remote": self.remote_gate(), "local": {"command": seen}})
+        out = self.stop()
+        self.assertIn("quality gates passed: remote, local", out["reason"])
+        results = self.results_of_gates()
+        self.assertEqual(("github", record["html_url"]),
+                         (results["remote"]["ranOn"], results["remote"]["url"]))
+        self.assertEqual("local", results["local"]["ranOn"])
+        self.assertNotIn("url", results["local"])
+        report = self.read(self.run_path("quality.md"))
+        self.assertLess(report.index("| remote |"), report.index("| local |"))
+        self.assertIn(record["html_url"], self.log("remote"))
+        self.assertIn("spec.md", self.log("remote"))  # left out of the snapshot
+        self.assertNotIn(self.BRANCH, self.refs())
+
+    def test_a_failed_job_blocks_the_phase_and_uses_one_iteration(self):
+        record = self.github_run(5, [job("a", "failure")], conclusion="failure")
+        self.runs([], [record])
+        self.fake.answer("GET actions/jobs/0/logs", {"text": "noise\nFAILED: boom\n"})
+        self.start({"g": self.remote_gate(github={"jobs": ["a"], "logFrom": "FAILED"}, hint="Fix it.")})
+        before = self.state()["iter"]
+        out = self.stop()
+        self.assertEqual("block", out["decision"])
+        for text in ("Quality gates failed: g", "failed on GitHub", "Fix it.", "### Job a", "FAILED: boom",
+                     record["html_url"]):
+            self.assertIn(text, out["reason"])
+        self.assertNotIn("noise", out["reason"])
+        state = self.state()
+        self.assertEqual((before + 1, "fail"), (state["iter"], state["qualityResults"]["g"]["result"]))
+
+    def test_a_warn_gate_that_fails_on_github_only_warns(self):
+        record = self.github_run(5, [job("a", "failure")], conclusion="failure")
+        self.runs([], [record])
+        self.fake.answer("GET actions/jobs/0/logs", {"text": "boom\n"})
+        self.start({"g": self.remote_gate(level="warn")})
+        self.assertIn("g (failed on GitHub", self.stop()["reason"])
+        self.assertEqual("warn", self.results_of_gates()["g"]["result"])
+
+    def test_no_result_pauses_and_uses_no_iteration(self):
+        record = self.github_run(5, [job("a", "failure", check_run_url="x/check-runs/7", **NOT_STARTED)], conclusion="failure")
+        self.runs([], [record])
+        self.fake.answer("GET check-runs/7/annotations", {"json": [{"message": "spending limit reached"}]})
+        self.start({"g": self.remote_gate()})
+        before = self.state()["iter"]
+        out = self.stop()
+        state = self.state()
+        self.assertEqual(("paused", before), (state["status"], state["iter"]))
+        self.assertIn("spending limit reached", state["qualityResults"]["g"]["reason"])
+        self.assertIn("spending limit reached", out["systemMessage"])
+        self.assertIn("spending limit reached", self.log("g"))
+
+    def test_a_missing_gh_pauses(self):
+        self.start({"g": self.remote_gate()})
+        with mock.patch.object(workflow, "GH", NO_GH):
+            self.stop()
+        self.assertEqual("paused", self.state()["status"])
+        self.assertIn(NO_GH[0], self.results_of_gates()["g"]["reason"])
+
+    def test_a_refused_prefix_is_broken(self):
+        self.start({"g": self.remote_gate()},
+                   github={"workflow": "ci.yml", "branchPrefix": "m"})
+        self.run_git("branch", "-m", "ain")
+        self.stop()
+        self.assertIn("branchPrefix", self.results_of_gates()["g"]["reason"])
+        self.assertEqual(("paused", []), (self.state()["status"], self.reads()))
+
+    def protected(self, **quality):
+        self.write("keep.txt")
+        self.run_git("add", "keep.txt")
+        self.run_git("commit", "-q", "-m", "keep")
+        self.start({"guarded": self.remote_gate(protect=["keep.txt"]),
+                    "forbidding": self.remote_gate(forbid=["TODO"]),
+                    "local": {"command": "echo ran > .claude/ran"}}, **quality)
+        self.write("keep.txt", "changed\n")
+        self.write("a.txt", "TODO\n")
+
+    def test_protection_fails_its_gate_before_a_push_and_starts_no_run(self):
+        self.protected()
+        out = self.stop()
+        self.assertEqual("block", out["decision"])
+        self.assertEqual([], self.fake.calls())
+        self.assertEqual([], self.reads())
+        results = self.results_of_gates()
+        self.assertEqual(["fail", "fail", "pass"],
+                         [results[n]["result"] for n in ("guarded", "forbidding", "local")])
+        self.assertNotIn("ranOn", results["guarded"])
+
+    def test_a_protection_failure_with_fail_fast_pushes_nothing(self):
+        self.protected(failFast=True)
+        self.stop()
+        self.assertEqual(([], []), (self.fake.calls(), self.reads()))
+        self.assertFalse(self.exists(".claude/ran"))
+
+    def test_a_gate_that_passes_protection_still_runs(self):
+        self.github_passes()
+        self.start({"guarded": self.remote_gate(forbid=["TODO"]), "g": self.remote_gate()})
+        self.write("a.txt", "TODO\n")
+        self.stop()
+        self.assertEqual(1, len(self.pushed()))
+        self.assertEqual("pass", self.results_of_gates()["g"]["result"])
+
+    def rerun(self):
+        workflow.update_state(self.root, lambda s: s.update(phase="implement", status="active"))
+        return self.stop()
+
+    def test_a_github_pass_is_reused_without_a_gh_call(self):
+        record = self.github_passes()
+        self.start({"g": self.remote_gate()})
+        self.stop()
+        calls, reads = self.fake.calls(), self.reads()
+        self.rerun()
+        self.assertEqual((calls, reads), (self.fake.calls(), self.reads()))
+        result = self.results_of_gates()["g"]
+        self.assertEqual((True, "github", record["html_url"]), (result["reused"], result["ranOn"], result["url"]))
+
+    def test_a_pass_is_not_reused_in_the_other_place(self):
+        self.github_passes()
+        self.start({"g": self.remote_gate(command="exit 0")}, mode="local")
+        self.stop()
+        self.assertEqual("local", self.results_of_gates()["g"]["ranOn"])
+        workflow.update_state(self.root, lambda s: s.update(qualityMode="mixed"))
+        self.rerun()
+        result = self.results_of_gates()["g"]
+        self.assertEqual(("github", None), (result["ranOn"], result.get("reused")))
+        workflow.update_state(self.root, lambda s: s.update(qualityMode="local"))
+        self.rerun()
+        result = self.results_of_gates()["g"]
+        self.assertEqual(("local", None), (result["ranOn"], result.get("reused")))
+
+    def test_the_key_of_a_local_gate_is_unchanged(self):
+        definition = json.dumps(["g", {"command": "x"}, "x"], sort_keys=True)
+        self.assertEqual(hashlib.sha256((definition + "\ntree").encode("utf-8")).hexdigest(),
+                         workflow.gate_key("g", {"command": "x"}, None, "tree"))
+
+    def earlier(self, *names):
+        workflow.update_state(self.root, lambda s: s.update(
+            qualityResults={name: {"result": "pass", "key": "old"} for name in names}))
+
+    def test_fail_fast_cancels_the_run_and_keeps_earlier_results(self):
+        record = self.github_run(5, [job("a", "failure"), job("b", None)])
+        self.runs([], [record])
+        self.fake.answer("GET actions/jobs/0/logs", {"text": "boom\n"})
+        self.start({"a": self.remote_gate("a"), "b": self.remote_gate("b")}, failFast=True)
+        self.earlier("b")
+        self.stop()
+        self.assertEqual([5], self.cancelled())
+        self.assertEqual("fail", self.results_of_gates()["a"]["result"])
+        self.assertEqual("old", self.results_of_gates()["b"]["key"])
+
+    def test_a_failing_local_gate_with_fail_fast_cancels_the_run(self):
+        record = self.github_run(5, [job("a", None)])
+        self.runs([record])
+        self.start({"a": self.remote_gate(), "local": {"command": "exit 1"}}, failFast=True)
+        self.earlier("a")
+        self.stop()
+        self.assertEqual([5], self.cancelled())
+        self.assertEqual("old", self.results_of_gates()["a"]["key"])
+
+    def test_gates_decided_when_one_breaks_keep_their_records(self):
+        record = self.github_run(5, [job("a", "cancelled"), job("b"), job("c", None)])
+        self.runs([], [record])
+        self.start({"a": self.remote_gate("a"), "b": self.remote_gate("b"), "c": self.remote_gate("c")})
+        self.stop()
+        results = self.results_of_gates()
+        self.assertEqual({"a": "broken", "b": "pass"}, {n: r["result"] for n, r in results.items()})
+        self.assertEqual("a", self.state()["pausedFor"]["gate"])
+
+    def check_a_failure_beside_no_result(self, *order):
+        record = self.github_run(5, [job("a", "failure"), job("b", "cancelled")], conclusion="failure")
+        self.runs([], [record])
+        self.fake.answer("GET actions/jobs/0/logs", {"text": "boom\n"})
+        self.start({name: self.remote_gate(name) for name in order}, failFast=True)
+        self.earlier("b")
+        self.write(os.path.relpath(self.run_path("quality", "b.log"), self.root), "earlier log\n")
+        before = self.state()["iter"]
+        out = self.stop()
+        state = self.state()
+        self.assertEqual("block", out["decision"])
+        self.assertEqual((before + 1, "implement"), (state["iter"], state["phase"]))
+        self.assertNotEqual("paused", state["status"])
+        self.assertEqual("fail", state["qualityResults"]["a"]["result"])
+        self.assertEqual("old", state["qualityResults"]["b"]["key"])
+        self.assertEqual("earlier log\n", self.log("b"))
+
+    def test_fail_fast_a_failure_wins_over_a_later_gate_without_a_result(self):
+        self.check_a_failure_beside_no_result("a", "b")
+
+    def test_fail_fast_a_failure_wins_over_an_earlier_gate_without_a_result(self):
+        self.check_a_failure_beside_no_result("b", "a")
+
+    def test_a_protection_failure_with_fail_fast_ends_the_checks(self):
+        self.protected(failFast=True)
+
+        def hits(root, config, state, gate):
+            if gate.get("forbid"):
+                raise OSError("boom")
+            return []
+
+        with mock.patch.object(workflow, "forbid_hits", hits):
+            out = self.stop()
+        self.assertEqual("block", out["decision"])
+        self.assertEqual(["guarded"], list(self.results_of_gates()))
+
+    def test_the_time_runs_out(self):
+        record = self.github_run(5, [job("a", None)])
+        self.runs([], [record])
+        self.start({"g": self.remote_gate(), "local": {"command": "exit 0"}}, timeoutSec=1000)
+        began = self.clock.now
+        timeouts = []
+        original = workflow.run_quality_gate
+
+        def spy(*args, **kwargs):
+            timeouts.append(args[5])
+            return original(*args, **kwargs)
+
+        with mock.patch.object(workflow, "run_quality_gate", spy):
+            self.stop()
+        self.assertEqual([940], timeouts)
+        self.assertLessEqual(self.clock.now, began + 1000)
+        self.assertEqual(1, len(self.pushed()))
+        self.assertEqual([5], self.cancelled())
+        self.assertNotIn(self.BRANCH, self.refs())
+        self.assertIn("quality.timeoutSec", self.results_of_gates()["g"]["reason"])
+
+    def test_the_notes_of_the_cleanup_are_in_the_log(self):
+        record = self.github_run(5, [job("a", None)])
+        self.runs([], [record])
+        self.fake.answer("POST *", {"code": 1, "stderr": "gh: Forbidden (HTTP 403)"})
+        self.start({"g": self.remote_gate(timeoutSec=1)})
+        self.stop()
+        self.assertIn("was not cancelled", self.log("g"))
+
+    def test_close_runs_after_an_exception(self):
+        self.runs([])
+        self.start({"g": self.remote_gate(), "local": {"command": "exit 0"}})
+        with mock.patch.object(workflow, "run_quality_gate", side_effect=KeyError("boom")):
+            with self.assertRaises(KeyError):
+                self.stop()
+        self.assertNotIn(self.BRANCH, self.refs())
+
+    def test_without_a_github_gate_gh_is_never_called(self):
+        self.start({"g": {"command": "exit 0"}})
+        with mock.patch.object(workflow, "GithubSession") as session:
+            self.stop()
+        session.assert_not_called()
+        self.assertEqual(([], []), (self.fake.calls(), self.reads()))
 
 
 if __name__ == "__main__":

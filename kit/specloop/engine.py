@@ -2394,6 +2394,16 @@ def write_gate_log(root, name, raw, directory=QUALITY_DIR):
         print("[specloop] could not write the log of gate '%s': %s" % (name, e), file=sys.stderr)
 
 
+def append_gate_log(root, name, text):
+    """Add `text` to run/quality/<name>.log. Never raises."""
+    try:
+        os.makedirs(os.path.dirname(gate_log_path(root, name)), exist_ok=True)
+        with open(gate_log_path(root, name), "ab") as f:
+            f.write(text.encode("utf-8", "replace"))
+    except OSError as e:
+        print("[specloop] could not write the log of gate '%s': %s" % (name, e), file=sys.stderr)
+
+
 def gate_record(state, name, result, exit_code, duration, **extra):
     return dict({"name": name, "result": result, "exitCode": exit_code, "durationSec": round(duration, 2),
                  "phase": state["phase"], "stepId": state.get("stepId"), "finishedAt": now()}, **extra)
@@ -2519,7 +2529,7 @@ def run_quality_gate(root, config, state, name, gate, budget_left=None, command=
     timeout = gate.get("timeoutSec", config.get("checkTimeoutSec", 900))
     started = time.monotonic()
     exit_code, timed_out, reason = None, False, None
-    limited_by_budget = False
+    limited_by_budget, ran = False, False
     if not _is_number(timeout) or timeout <= 0:
         reason = "timeoutSec is not a positive number: %r" % (timeout,)
         raw = ("[specloop] %s\n" % reason).encode("utf-8")
@@ -2529,6 +2539,7 @@ def run_quality_gate(root, config, state, name, gate, budget_left=None, command=
     else:
         if budget_left is not None and budget_left < timeout:
             timeout, limited_by_budget = budget_left, True
+        ran = True
         try:
             shell_command = command or gate["command"]
             proc = run_limited([resolve_shell(config), "-c", shell_command], timeout, cwd=root, merge_stderr=True)
@@ -2576,6 +2587,8 @@ def run_quality_gate(root, config, state, name, gate, budget_left=None, command=
     duration = time.monotonic() - started
     write_gate_log(root, name, raw, log_dir)
     record = gate_record(state, name, result, exit_code, duration)
+    if ran:
+        record["ranOn"] = "local"
     if value is not None:
         record["metric"] = value
     if baseline is not None and not measure and is_ratchet_gate(config, gate):
@@ -2719,6 +2732,8 @@ def _gate_exit(record):
         return "protection"
     if record.get("timedOut"):
         return "timed out"
+    if record.get("ranOn") == "github":
+        return "failed on GitHub"
     if record["exitCode"] is None:
         return "could not be run"
     return "exit code %d" % record["exitCode"]
@@ -3272,12 +3287,16 @@ def tree_key(root, config):
     return hashlib.sha256(("%s\n%s" % (head, tree)).encode("utf-8")).hexdigest()
 
 
-def gate_key(name, gate, command, tree):
+def gate_key(name, gate, command, tree, github=None):
     """The key a passing result is reused under: gate name, gate definition, the command that runs and the
-    content hash of the working tree. None when the tree has no hash."""
+    content hash of the working tree. `github` is (workflow, remote) for a gate that runs on GitHub, so that a
+    pass is never reused in the other place. None when the tree has no hash."""
     if tree is None:
         return None
-    definition = json.dumps([name, gate, command or gate.get("command")], sort_keys=True, default=str)
+    parts = [name, gate, command or gate.get("command")]
+    if github:
+        parts.append(["github", *github])
+    definition = json.dumps(parts, sort_keys=True, default=str)
     return hashlib.sha256((definition + "\n" + tree).encode("utf-8")).hexdigest()
 
 
@@ -3289,7 +3308,7 @@ def reused_gate_run(root, state, name, key):
     if key is None or not isinstance(prior, dict) or prior.get("result") != "pass" or prior.get("key") != key:
         return None
     record = gate_record(state, name, "pass", prior.get("exitCode"), 0, key=key, reused=True)
-    for extra in ("metric", "baseline"):
+    for extra in ("metric", "baseline", "ranOn", "url"):
         if extra in prior:
             record[extra] = prior[extra]
     try:
@@ -3298,6 +3317,154 @@ def reused_gate_run(root, state, name, key):
     except OSError:
         output = ""
     return record, output
+
+
+def _fail_fast(config):
+    return quality_block(config).get("failFast") is True
+
+
+def _ends_gates(config, record):
+    """True when no further gate runs, or is waited for, after this record."""
+    return record["result"] == "broken" or (record["result"] == "fail" and _fail_fast(config))
+
+
+def _local_gate_run(root, config, state, name, gate, tree, budget_left):
+    """(record, output) of a gate that runs here, or of an earlier pass of it. `tree` and `budget_left` are
+    functions, so that they are asked only when needed."""
+    command, record, output = expand_changed_files(root, config, state, name, gate)
+    if record:
+        write_gate_log(root, name, output.encode("utf-8"))
+        return record, output
+    key = gate_key(name, gate, command, tree())
+    reused = reused_gate_run(root, state, name, key)
+    if reused:
+        return reused
+    record, output = run_quality_gate(root, config, state, name, gate, budget_left(), command,
+                                      _metric_number(baseline_values(state).get(name)))
+    if key is not None:
+        record["key"] = key
+    return record, output
+
+
+def _github_gate_run(root, config, state, session, name, gate, decision, url, duration):
+    """(record, output) of a gate that the session decided. The output, which the caller writes as the gate's log,
+    names the run and what the snapshot left out, and holds the output of each failed job."""
+    lines, reason = [], decision.reason
+    if url:
+        lines.append("Run: %s" % url)
+    if session.left_out:
+        lines.append("Left out of the snapshot, untracked since before the run: %s" % ", ".join(session.left_out))
+    for job in decision.not_started:
+        notes = ["%s did not start: %s" % (job.get("name"), " ".join(m.split())) for m in session.annotations(job)]
+        if decision.outcome == "none":
+            reason = "; ".join([reason] + notes)
+        else:
+            lines += notes
+    for job in decision.failed:
+        lines += ["", "### Job %s" % job.get("name"), session.job_log(job, gate["github"].get("logFrom"))]
+    if decision.outcome == "none":
+        result = "broken"
+        lines.append("[specloop] %s" % reason)
+    elif decision.outcome == "fail":
+        result = "warn" if gate.get("level", "block") == "warn" else "fail"
+    else:
+        result = "pass"
+    record = gate_record(state, name, result, None, duration, ranOn="github")
+    if url:
+        record["url"] = url
+    if result == "broken":
+        record["reason"] = reason
+    return record, "\n".join(lines) + "\n"
+
+
+def _split_gate_runs(root, config, state, selected, remote, tree, budget):
+    """The (record, output) pairs, in declared order, of a Stop on which the gates named in `remote` run on
+    GitHub and the others here, at the same time. A gate that the end of the Stop left without a result has no
+    pair. Also returns the record of the gate that broke first, or None."""
+    results: Any = {}
+    broken: list = []
+    unanswered: Any = {}  # the output of each GitHub gate without a result; its log waits for settle()
+    started = _clock()
+
+    def add(name, run):
+        results[name] = run
+        if run[0]["result"] == "broken":
+            broken.append(run[0])
+        return _ends_gates(config, run[0])
+
+    def settle():
+        """With failFast a failure ends the Stop, so a GitHub gate without a result by then is not broken: it gets
+        no record, and keeps its earlier result and log."""
+        failed = _fail_fast(config) and any(run[0]["result"] == "fail" for run in results.values())
+        for name, output in unanswered.items():
+            if failed:
+                broken.remove(results.pop(name)[0])
+            else:
+                write_gate_log(root, name, output.encode("utf-8", "replace"))
+
+    def finished():
+        return [results[n] for n, _ in selected if n in results], broken[0] if broken else None
+
+    # Every protection check comes before the push.
+    ended = False
+    for name, gate in selected:
+        protected = protection_run(root, config, state, name, gate)
+        if protected:
+            ended = add(name, protected)
+            if ended:
+                break
+    if ended:
+        return finished()
+
+    settings = dict(GITHUB_DEFAULTS, **quality_block(config).get("github", {}))
+    needed, keys = [], {}
+    for name, gate in selected:
+        if name in remote and name not in results:
+            place = (gate["github"].get("workflow") or settings.get("workflow"), settings["remote"])
+            keys[name] = gate_key(name, gate, None, tree(), place)
+            reused = reused_gate_run(root, state, name, keys[name])
+            if reused:
+                results[name] = reused
+            else:
+                needed.append((name, gate))
+    session = GithubSession(root, config, state) if needed else None
+
+    def report(name, decision, url):
+        run = _github_gate_run(root, config, state, session, name, dict(needed)[name], decision, url,
+                               _clock() - started)
+        if keys[name] is not None:
+            run[0]["key"] = keys[name]
+        if run[0]["result"] == "broken":
+            unanswered[name] = run[1]
+        else:
+            write_gate_log(root, name, run[1].encode("utf-8", "replace"))
+        return add(name, run)
+
+    def budget_left():
+        return budget - (_clock() - started) - (session.reserve if session else 0)
+
+    try:
+        if session:
+            try:
+                session.start(needed, started + budget)
+            except RefusedPrefix as e:
+                for name, _ in needed:
+                    write_gate_log(root, name, ("[specloop] %s\n" % e.reason).encode("utf-8"))
+                    add(name, (gate_record(state, name, "broken", None, 0, reason=e.reason), e.reason))
+                return finished()
+        for name, gate in selected:
+            if name not in remote and name not in results:
+                if add(name, _local_gate_run(root, config, state, name, gate, tree, budget_left)):
+                    return finished()
+        if session:
+            session.wait(report)
+    finally:
+        if session:
+            notes = session.close()
+            settle()  # before the notes, which are added to the logs
+            for name, _ in needed if notes else ():
+                append_gate_log(root, name, "".join("[specloop] %s\n" % note for note in notes))
+    return finished()
 
 
 def run_quality_gates(root, config, state, outcome):
@@ -3317,49 +3484,39 @@ def run_quality_gates(root, config, state, outcome):
     if invalid:
         records = [invalid_gate_record(root, state, name, errors) for name, errors in invalid.items()]
         return broken_outcome(records, {"gate": records[0]["name"], "reason": records[0]["reason"]})
-    fail_fast = quality_block(config).get("failFast") is True
-    runs = []
-    budget = quality_budget(root, config)
-    started = _clock()
-    baselines = baseline_values(state)
-    tree: Any = _UNSET
     if quality_block_changed(config, state):
         runs = block_changed_runs(root, config, state, selected)
         details, full = gate_failure(config, runs)
         return {"result": "fail", "details": details, "full": full, "quality": [r for r, _ in runs],
                 "qualityOutputs": _outputs_of(runs)}
-    for name, gate in selected:
-        protected = protection_run(root, config, state, name, gate)
-        if protected:
-            runs.append(protected)
-            if protected[0]["result"] == "broken":
-                return broken_outcome([r for r, _ in runs], {"gate": name, "reason": protected[0]["reason"]},
-                                      _outputs_of(runs))
-            if fail_fast and protected[0]["result"] == "fail":
+    budget = quality_budget(root, config)
+    hashed: Any = _UNSET
+
+    def tree():
+        nonlocal hashed
+        if hashed is _UNSET:
+            hashed = tree_key(root, config)
+        return hashed
+
+    mode = effective_mode(root, config, state)[0]
+    remote = [name for name, gate in selected if gate_place(gate, mode) == "github"]
+    broken = None
+    if remote:
+        runs, broken = _split_gate_runs(root, config, state, selected, remote, tree, budget)
+    else:
+        runs = []
+        started = _clock()
+        for name, gate in selected:
+            run = protection_run(root, config, state, name, gate) or _local_gate_run(
+                root, config, state, name, gate, tree, lambda: budget - (_clock() - started))
+            runs.append(run)
+            if run[0]["result"] == "broken":
+                broken = run[0]
+            if _ends_gates(config, run[0]):
                 break
-            continue
-        command, record, output = expand_changed_files(root, config, state, name, gate)
-        if record:
-            write_gate_log(root, name, output.encode("utf-8"))
-        else:
-            if tree is _UNSET:
-                tree = tree_key(root, config)
-            key = gate_key(name, gate, command, tree)
-            reused = reused_gate_run(root, state, name, key)
-            if reused:
-                record, output = reused
-            else:
-                record, output = run_quality_gate(root, config, state, name, gate, budget - (_clock() - started),
-                                                  command, _metric_number(baselines.get(name)))
-                if key is not None:
-                    record["key"] = key
-        runs.append((record, output))
-        if record["result"] == "broken":
-            return broken_outcome([r for r, _ in runs], {"gate": name, "reason": record["reason"]},
-                                  _outputs_of(runs))
-        if fail_fast and record["result"] == "fail":
-            break
     records = [record for record, _ in runs]
+    if broken:
+        return broken_outcome(records, {"gate": broken["name"], "reason": broken["reason"]}, _outputs_of(runs))
     if any(record["result"] == "fail" for record in records):
         details, full = gate_failure(config, runs)
         return {"result": "fail", "details": details, "full": full, "quality": records,
@@ -4274,8 +4431,10 @@ class GithubSession:
 
     def wait(self, report):
         """Poll until every gate is decided. `report(name, decision, url)` is called for each gate as soon as it is,
-        with the Decision and the address of its run or None. A true return value ends the waiting."""
+        with the Decision and the address of its run or None. A true return value ends the waiting, after the
+        gates that are decided by then are reported too."""
         undecided = list(self.gates)
+        ended = False
         while undecided:
             for tracked in self.runs:
                 if any(gate.run is tracked and gate.decision is None for gate in undecided):
@@ -4287,12 +4446,23 @@ class GithubSession:
                 gate.decision = decision
                 undecided.remove(gate)
                 url = gate.run.run.get("html_url") if gate.run and gate.run.run else None
-                if report(gate.name, decision, url):
-                    return
-                self._cancel_unneeded(undecided)
+                ended = bool(report(gate.name, decision, url)) or ended
+                if not ended:
+                    self._cancel_unneeded(undecided)
+            if ended:
+                return
             if undecided:
                 limits = [limit for gate in undecided for limit, _ in self._limits(gate)]
                 _sleep(min([self.settings["pollSec"]] + [limit - _clock() for limit in limits]))
+
+    def job_log(self, job, log_from):
+        """gh_job_log of a failed job, within the time of the waiting."""
+        if self._left() <= 0:
+            return "(the log was not read: no time is left)"
+        return gh_job_log(self.root, self.repository, job["id"], log_from, self._timeout())
+
+    def annotations(self, job):
+        return gh_annotations(self.root, self.repository, job, self._timeout()) if self._left() > 0 else []
 
     def _new_run(self, tracked, timeout):
         """The pushed run of `tracked` when GitHub lists it now, else None."""

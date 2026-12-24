@@ -6,7 +6,8 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 
 ### Added
 
-- Configuration keys for gates that run on GitHub Actions: `quality.mode`, `quality.github`, and the gate keys `runOn` and `github`. `/sl-go` and the Stop hook validate them. Nothing runs on GitHub yet. See [GitHub gates](docs/github-gates.md).
+- Configuration keys for gates that run on GitHub Actions: `quality.mode`, `quality.github`, and the gate keys `runOn` and `github`. `/sl-go` and the Stop hook validate them. See [GitHub gates](docs/github-gates.md).
+- The Stop hook runs the gates that the mode sends to GitHub: it pushes a snapshot to a temporary branch, runs the local gates meanwhile and reads the results. No result pauses the run. Each gate result records `ranOn` and, for GitHub, `url`. See [Running and waiting](docs/github-gates.md#running-and-waiting).
 - When the quality mode sends a gate to GitHub, `/sl-go` requires personal consent (`quality.github.allowPush` in `config.local.json`), `gh`, a git work tree and the configured remote. See [Consent](docs/github-gates.md#consent).
 - `/sl-quality mode` shows where the gates run and switches the mode, for the run or in `config.local.json`. Claude may run it in the chat that owns the run, not in a subagent. See [Switching the mode](docs/github-gates.md#switching-the-mode).
 

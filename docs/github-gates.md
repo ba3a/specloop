@@ -2,7 +2,7 @@
 
 # GitHub gates
 
-A [quality gate](quality-gates.md) can be set to run on GitHub Actions instead of on your machine. This version reads and validates the settings, decides where each gate would run, and checks that a push is allowed and possible. Every gate still runs its `command` locally, and nothing is pushed.
+A [quality gate](quality-gates.md) can be set to run on GitHub Actions instead of on your machine. The Stop hook pushes a snapshot of your work to a temporary branch, waits for the workflow and reads the results, while the other gates run locally. A manual [`/sl-quality run`](quality-gates.md#trying-gates-with-run) still runs every `command` locally.
 
 ## Configuration
 
@@ -42,7 +42,7 @@ Each person who agrees to push sets this in `config.local.json`:
 | `quality.github.workflow` | none | The workflow file name, for gates that do not set their own. |
 | `quality.github.startTimeoutSec` | `300` | Seconds to wait for GitHub to list the run. |
 | `quality.github.pollSec` | `15` | Seconds between two status requests. |
-| `quality.github.onUnavailable` | `"pause"` | When GitHub gives no result: `"pause"` pauses the run, `"local"` runs the `command` here. |
+| `quality.github.onUnavailable` | `"pause"` | When GitHub gives no result: `"pause"` pauses the run. `"local"` is accepted, and pauses the run too for now. |
 
 ## Gate keys
 
@@ -106,7 +106,17 @@ The push runs your `pre-push` hook, because Git LFS needs it. git never prompts 
 
 The repository for `gh` comes from the push URL of the remote. It must be an `https`, `ssh` or `user@host:owner/repo` URL.
 
-## Runs
+## Running and waiting
+
+When a gate of the phase goes to GitHub, one Stop does this:
+
+1. It checks [`protect` and `forbid`](quality-gates.md#protected-files) for every gate. A gate that fails here is not sent to GitHub. A check that cannot run, or a failing `block` gate with `failFast`, ends the Stop before anything is pushed.
+2. It [reuses earlier passes](quality-gates.md#reusing-a-pass). A GitHub pass is reused without a `gh` call.
+3. It pushes the snapshot, if a gate needs a new run.
+4. It runs the local gates in declared order, while GitHub runs.
+5. It waits for the GitHub gates.
+
+The results are reported in declared order. A workflow edit, a commit or any other change to the tree gives a new snapshot and a new run.
 
 The gates of one Stop share at most one push, and gates with the same workflow share one run.
 
@@ -118,7 +128,23 @@ The status of each run is read every `pollSec` seconds. A failed call is retried
 - The gate's `timeoutSec`, when it is set, counted from the push, or from the start of the Stop for an existing run.
 - The time budget of the Stop, `quality.timeoutSec`.
 
-A run is cancelled as soon as no gate waits for it. At the end, the open runs are cancelled and the temporary branch is deleted. 60 seconds of the budget, at most a quarter of a small one, are kept for this.
+A run is cancelled as soon as no gate waits for it. At the end, also after an error, the open runs are cancelled and the temporary branch is deleted. 60 seconds of the budget, at most a quarter of a small one, are kept for this, so local gates get that much less.
+
+With `failFast`, the first failing `block` gate, local or GitHub, ends the waiting and cancels the runs. The first broken gate ends the waiting too. A gate without a result by then keeps its earlier one. With `failFast`, a failure wins over a GitHub gate that has no result, for example a job that GitHub cancelled: that gate is not broken, the phase is blocked and the run does not pause.
+
+## Results
+
+| Matching jobs | Gate result |
+|---|---|
+| At least one ran, and every one that ran succeeded | `pass` |
+| Any `failure` | `fail`, or `warn` at that level |
+| No failure, and any other conclusion | [broken](quality-gates.md#broken-gates) |
+| No job matches, or all matching jobs were skipped | broken |
+| No result: `gh` missing or failing, push refused, no run in time, a job that did not start, a time limit | broken |
+
+A broken gate pauses the run and uses no iteration. Its reason names the cause, with the annotations of a job that never started. A refused `branchPrefix` also makes the gate broken.
+
+Each result records `ranOn` (`"local"` or `"github"`) and, for GitHub, `url`, the address of the run. The log `run/quality/<gate>.log` of a GitHub gate holds that address, the files that were left out of the snapshot because they were untracked before the run, the output of each failed job (from `logFrom`, else the last 200 lines) and the notes of the cleanup, such as a branch that was not deleted.
 
 ## Validation
 
@@ -140,6 +166,8 @@ A change to these keys during a run counts as a change to the [quality block](qu
 ## See also
 
 - [Quality gates](quality-gates.md): the gates, their other keys and their results.
+- [How it works](how-it-works.md): the hooks that run the gates.
+- [Hacks and limitations](limitations.md#github-gates): what GitHub gates cannot do.
 - [Configuration](configuration.md): the configuration files and their layering.
 - [Feature mode](feature-mode.md): the step commit that a snapshot matches.
 - [Commands](commands.md#sl-quality): the forms of `/sl-quality`.

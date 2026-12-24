@@ -85,7 +85,7 @@ In a feature-mode run, `run/quality.md` and `run/quality/` move to `run/steps/<i
 
 A gate that passed is not run again while nothing it depends on changed. Each result stores a `key`: a hash of the gate name, its definition, the command that ran (after placeholders are expanded) and a content hash of the working tree. The tree hash covers HEAD, every tracked change and every untracked file that git does not ignore, and leaves out specloop's own state under `.claude/specloop/run/`. A reused result is marked `reused: true`, keeps its `metric` and `baseline`, and shows the log of the run that made it.
 
-Any change to a file, to the gate definition or to HEAD gives a new key, so the gate runs. A `fail`, `warn`, `broken` or `skipped` result, a missing result and a project that is not a git repository never reuse: the gate always runs. A gate that writes files into the tree changes the key itself, so it runs again on the next stop.
+The key of a gate that runs [on GitHub](github-gates.md#running-and-waiting) also holds the place, the workflow and the remote, so a pass in one place is never reused in the other. Any change to a file, to the gate definition or to HEAD gives a new key, so the gate runs. A `fail`, `warn`, `broken` or `skipped` result, a missing result and a project that is not a git repository never reuse: the gate always runs. A gate that writes files into the tree changes the key itself, so it runs again on the next stop.
 
 ## Pass criteria
 
@@ -247,6 +247,8 @@ A gate is `broken` when it cannot give an answer, so neither the agent nor a ret
 - its [ratchet baseline](#existing-problems) cannot be measured, for any of the reasons above;
 - its definition is invalid when the Stop hook runs it. `/sl-go` validates the block (see [Validation](#validation)), but `config.json` or `config.local.json` may change afterwards. A gate that is not an object, or whose `phases` is not a list of phase names, counts in every phase that runs gates. An invalid key of the block itself, such as `failFast`, makes every gate of the phase broken, and a `quality` or `gates` value that is not an object pauses the run in every such phase.
 
+A gate that runs [on GitHub](github-gates.md#results) is broken when GitHub gives no result for it.
+
 Any other exit code is an ordinary failure, even when its cause is a missing plugin or a broken build script: a Gradle wrapper that exits 1 fails the gate, and the agent handles it.
 
 A broken gate, at level `block` or `warn`, pauses the run instead of failing the phase. The status becomes `paused`, `state.json` records the first broken gate and its reason under `pausedFor`, for example `{"gate": "detekt", "reason": "command not found (exit 127)"}`, and the gate's last result is `broken` with the same `reason`. No iteration is used and nothing is written to `run/last-failure.md`. The stop is not blocked: the message is for you, and it names each broken gate with its reason. Invalid definitions are all reported at once and no gate command runs. A gate that breaks while running ends the run of gates; later gates do not run and keep their previous results.
@@ -268,7 +270,7 @@ Fix the gate or install its tool. If the fix changes the `quality` block while t
 
 ## Time budget
 
-`quality.timeoutSec` is one budget for all gates of a stop together, not a limit per gate. Gates run one after another, and each gets `min(its own timeoutSec, time left)` as its timeout, so a later gate may be killed earlier than its own limit says. A gate that cannot start because the budget is used up is [broken](#broken-gates) and its reason says so. A hung gate is killed with every process it started, and the stop hook returns normally.
+`quality.timeoutSec` is one budget for all gates of a stop together, not a limit per gate. Gates run one after another, and each gets `min(its own timeoutSec, time left)` as its timeout, so a later gate may be killed earlier than its own limit says. A gate that cannot start because the budget is used up is [broken](#broken-gates) and its reason says so. A hung gate is killed with every process it started, and the stop hook returns normally. Gates [on GitHub](github-gates.md#running-and-waiting) run at the same time as the local ones, and waiting for them uses the same budget.
 
 The budget has to fit in the stop hook that hosts it. The hook's timeout is written into `settings.json` when specloop is installed, as `checkTimeoutSec + quality.timeoutSec + 60` from the merged defaults and `config.json`, and the same number is recorded in `manifest.json` as `stopTimeoutSec`. The effective budget is the smaller of `quality.timeoutSec` and `stopTimeoutSec - checkTimeoutSec - 60`, so a raised setting cannot outlive the hook. A manifest without `stopTimeoutSec`, written by an older installer, uses the configured value.
 

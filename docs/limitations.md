@@ -31,6 +31,10 @@ This option is for sessions not started with `--agent specloop-orchestrator` (se
 - edits made through Bash (for example `sed -i` or `>` redirects) are not covered;
 - `agent_type` alone is not trusted, because it is also present in the main conversation of a session started with `--agent`; in-process teammates carry an `agent_id` and are treated like subagents.
 
+## GitHub gates
+
+[GitHub gates](github-gates.md) push a snapshot to the remote and wait in the Stop hook, so the chat is busy for as long as the workflow takes, within `quality.timeoutSec`. If the hook process is killed, the temporary branch and its run stay. The next Stop on the same content uses that run.
+
 ## PreToolUse is only early feedback
 
 Claude Code's own deny rules have a similar limit; see [Native Claude Code features](native-features.md). PreToolUse sees tool calls, not what a command does. Its denials of edits to `protect`ed paths cover `Edit`, `Write`, `MultiEdit` and `NotebookEdit` only. They do not stop `sed -i`, `>` or a script run through Bash, and nothing in the hook can tell that such a command rewrites `detekt.yml`. The same holds for the denial of `run.sh advance` and `run.sh quality accept`: it matches the text of the Bash command, so a command that builds the call another way (a wrapper script, a variable, `python engine.py`) is not recognised. The `disable-model-invocation: true` setting of the command templates is the other half, and it only stops Claude from invoking the slash command.
@@ -39,6 +43,7 @@ Protection that matters therefore works when a gate runs: the engine compares th
 
 ## See also
 
+- [GitHub gates](github-gates.md): running gates on GitHub Actions.
 - [Delegating a phase](delegation.md): the key row for `feature.enforceDelegation` and the phase brief.
 - [Native Claude Code features](native-features.md): the limits of native deny rules, `/goal`, workflows and plugins.
 - [Guard rails](guard-rails.md): the other PreToolUse rules, including the denials of protected paths and of the commands only the user may run.

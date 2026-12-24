@@ -20,7 +20,7 @@ The phases are a configurable graph: see [Phases](phases.md) for the check types
 
 The engine plugs into four hooks:
 
-- **Stop**: each time Claude tries to end its turn, it runs the current phase's check. If the check fails, the stop is blocked and Claude gets the failure (for example the tail of the test output) and keeps working. If it passes, the workflow moves to the next phase and Claude gets that phase's instructions.
+- **Stop**: each time Claude tries to end its turn, it runs the current phase's check. If the check fails, the stop is blocked and Claude gets the failure (for example the tail of the test output) and keeps working. If it passes, the workflow moves to the next phase and Claude gets that phase's instructions. Some [quality gates](quality-gates.md) of this stop can run [on GitHub](github-gates.md#running-and-waiting).
 - **PreToolUse**: enforces per-phase edit restrictions. It blocks `git push` and `gh pr create`/`merge` until the workflow is done, and stops Claude from editing specloop's own state. See [Guard rails](guard-rails.md).
 - **SessionStart / UserPromptSubmit**: put the current phase and its instructions into context, so a new or resumed session picks up where the last one stopped.
 
@@ -70,3 +70,4 @@ Files in `<project>/.claude/agents/`:
 - [Commands](commands.md): the slash commands that drive the workflow.
 - [Native Claude Code features](native-features.md): why Claude Code's own features do not replace the engine.
 - [Quality gates](quality-gates.md): the gates, their results, presets and the state keys above.
+- [GitHub gates](github-gates.md): gates that run on GitHub Actions.
