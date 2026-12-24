@@ -1905,20 +1905,34 @@ def is_git_work_tree(root, config):
     return ok and out == "true"
 
 
-def effective_mode(root, config, state=None):
-    """(mode, source) of the quality mode: the run's own choice while it is running, then the layered
-    configuration. The source is the file that decides. A value that is no mode counts as "local"."""
+def current_mode(config, state):
+    """The quality mode in force: the run's own choice while it is running, then the merged configuration. A value
+    that is no mode counts as "local"."""
     state = state or {}
     chosen = state.get("qualityMode")
     if state.get("status") in RUNNING_STATUSES and chosen in QUALITY_MODES:
-        return chosen, "state.json"
+        return chosen
+    mode = quality_block(config).get("mode")
+    return mode if mode in QUALITY_MODES else "local"
+
+
+def has_github_gates(config):
+    """True when a gate has a github block, so that texts say where each gate runs or ran."""
+    return any(isinstance(gate, dict) and isinstance(gate.get("github"), dict)
+               for gate in quality_gates(config).values())
+
+
+def effective_mode(root, config, state=None):
+    """(current_mode, source): the source is the file that decides."""
+    state = state or {}
+    if state.get("status") in RUNNING_STATUSES and state.get("qualityMode") in QUALITY_MODES:
+        return state["qualityMode"], "state.json"
     source = "defaults.json"
     if "mode" in quality_block(_read_local_config(root)):
         source = "config.local.json"
     elif "mode" in quality_block(_read_json_tolerant(_path(root, "config.json"))):
         source = "config.json"
-    mode = quality_block(config).get("mode")
-    return (mode if mode in QUALITY_MODES else "local"), source
+    return current_mode(config, state), source
 
 
 def gate_place(gate, mode):
@@ -2756,6 +2770,28 @@ def _clip_tail(text, size):
     return TRUNCATED + text[len(text) - (size - len(TRUNCATED)):] if size > len(TRUNCATED) else ""
 
 
+class GateOutput(str):
+    """A gate output whose `parts`, (title, body) pairs, are clipped each on its own."""
+
+    parts: list
+
+    def __new__(cls, parts):
+        output = super().__new__(cls, "".join(title + body for title, body in parts) + "\n")
+        output.parts = parts
+        return output
+
+
+def clip_output(output, size):
+    """The end of a gate's output, in at most `size` characters and without the last line break. The failed jobs
+    of a GitHub gate share the size, so that a long one cannot hide another."""
+    text = output.rstrip("\n")
+    parts = getattr(output, "parts", None)
+    if parts is None or len(text) <= size:
+        return _clip_tail(text, size)
+    shares = _shares([len(body) for _, body in parts], size - sum(len(title) for title, _ in parts))
+    return "".join(title + _clip_tail(body, share) for (title, body), share in zip(parts, shares))[:size]
+
+
 def gate_failure(config, runs):
     """(details, full) for a gate run with failed block gates. `runs` is a list of (record, output). The first
     line names every failed gate; details stay within maxOutputChars, full holds every output complete."""
@@ -2773,12 +2809,12 @@ def gate_failure(config, runs):
         hint = (gates.get(record["name"]) or {}).get("hint")
         if isinstance(hint, str) and hint:
             title += "Hint: %s\n" % hint
-        sections.append((title, output.rstrip("\n")))
-    full = first + "".join(title + output + "\n" for title, output in sections)
+        sections.append((title, output))
+    full = first + "".join(title + output.rstrip("\n") + "\n" for title, output in sections)
     limit = config.get("maxOutputChars", 4000)
     fixed = len(first) + sum(len(title) + 1 for title, _ in sections)
-    shares = _shares([len(output) for _, output in sections], limit - fixed)
-    details = first + "".join(title + _clip_tail(output, share) + "\n"
+    shares = _shares([len(output.rstrip("\n")) for _, output in sections], limit - fixed)
+    details = first + "".join(title + clip_output(output, share) + "\n"
                               for (title, output), share in zip(sections, shares))
     return details[:limit], full
 
@@ -3001,7 +3037,10 @@ def _quality_gates_text(config, state):
              "only warns, and the reviewer sees the warning.", ""]
     for name, gate in selected:
         command = gate.get("command")
-        line = "- `%s` (%s)" % (name, gate.get("level") if gate.get("level") in GATE_LEVELS else "block")
+        level = str(gate.get("level") if gate.get("level") in GATE_LEVELS else "block")
+        if gate_place(gate, current_mode(config, state)) == "github":
+            level += ", runs on GitHub"
+        line = "- `%s` (%s)" % (name, level)
         if isinstance(command, str) and command.strip():
             line += ": `%s`" % _one_line(command)
         hint = gate.get("hint")
@@ -3360,8 +3399,8 @@ def _github_gate_run(root, config, state, session, name, gate, decision, url, du
             reason = "; ".join([reason] + notes)
         else:
             lines += notes
-    for job in decision.failed:
-        lines += ["", "### Job %s" % job.get("name"), session.job_log(job, gate["github"].get("logFrom"))]
+    jobs = [("\n\n### Job %s\n" % job.get("name"), session.job_log(job, gate["github"].get("logFrom")).rstrip("\n"))
+            for job in decision.failed]
     if decision.outcome == "none":
         result = "broken"
         lines.append("[specloop] %s" % reason)
@@ -3374,7 +3413,7 @@ def _github_gate_run(root, config, state, session, name, gate, decision, url, du
         record["url"] = url
     if result == "broken":
         record["reason"] = reason
-    return record, "\n".join(lines) + "\n"
+    return record, GateOutput([("", "\n".join(lines))] + jobs)
 
 
 FALLBACK_OUTPUT = "[specloop] the command, run here:\n"
@@ -3388,6 +3427,8 @@ def _fallback_gate_run(root, config, state, name, gate, tree, budget_left, unans
         output = output.split(FALLBACK_OUTPUT, 1)[-1]  # not the reason of an earlier Stop
     reason = unanswered[0]["reason"]
     record["githubReason"] = reason
+    if unanswered[0].get("url"):
+        record["lastUrl"] = unanswered[0]["url"]
     if record["result"] == "broken":
         record["reason"] = "GitHub gave no result (%s), and the command gave none here: %s" % (reason, record["reason"])
     output = "[specloop] GitHub gave no result: %s\n%s%s%s%s" % (reason, unanswered[1], notes, FALLBACK_OUTPUT, output)
@@ -3615,27 +3656,43 @@ def _fenced(text):
     return "%s\n%s\n%s" % (fence, text, fence)
 
 
+def _ran_on_cell(record):
+    """The "Ran on" cell of run/quality.md: the place, the address of a GitHub run and the note of a fallback."""
+    place = record.get("ranOn")
+    if not place and not record.get("githubReason"):
+        return "-"
+    text = {"github": "GitHub", "local": "local"}.get(place, "-")
+    if record.get("url"):
+        text += ", %s" % record["url"]
+    if record.get("githubReason"):
+        text += "; GitHub gave no result: %s" % _one_line(str(record["githubReason"]))
+    return text.replace("|", "\\|")
+
+
 def quality_report(config, state, records, outputs):
     """The text of run/quality.md: a row per gate that ran, the end of each warning's output, then the sections
     other steps fill. Built only from the records and outputs of one gate run."""
     where = "phase `%s`" % state["phase"]
     if state.get("stepId") is not None:
         where += ", step %s" % state["stepId"]
+    places = has_github_gates(config)
     lines = ["# Quality gates", "", "Last gate run: %s." % where, "",
-             "| Gate | Result | Duration | Metric |", "|------|--------|----------|--------|"]
+             "| Gate | Result | Duration | Metric |" + (" Ran on |" if places else ""),
+             "|------|--------|----------|--------|" + ("--------|" if places else "")]
     for record in records:
         metric = record.get("metric")
         lines.append("| %s | %s | %ss | %s |" % (
             record["name"], record["result"], _seconds_text(record.get("durationSec", 0)),
-            "-" if metric is None else _number_text(metric)))
+            "-" if metric is None else _number_text(metric)) + (" %s |" % _ran_on_cell(record) if places else ""))
     warned = [r for r in records if r["result"] == "warn"]
     if warned:
-        texts = [(outputs.get(r["name"]) or "").rstrip("\n") for r in warned]
+        texts = [outputs.get(r["name"]) or "" for r in warned]
         limit = config.get("maxOutputChars", 4000)
-        for record, text, share in zip(warned, texts, _shares([len(t) for t in texts], limit)):
+        shares = _shares([len(t.rstrip("\n")) for t in texts], limit)
+        for record, text, share in zip(warned, texts, shares):
             lines += ["", "## Warning: %s" % record["name"], "",
                       "The end of its output; the complete output is in `%s`." % _rel("run", QUALITY_DIR, record["name"] + ".log"),
-                      "", _fenced(_clip_tail(text, share))]
+                      "", _fenced(clip_output(text, share))]
     for extra in (quality_baseline_lines(config, state), quality_waived_lines(state), quality_accepted_lines(state)):
         if extra:
             lines += [""] + list(extra)
@@ -3662,7 +3719,13 @@ def record_quality(state, records):
     results = state.get("qualityResults")
     results = results if isinstance(results, dict) else {}
     for record in records:
-        results[record["name"]] = {key: value for key, value in record.items() if key != "name"}
+        stored = {key: value for key, value in record.items() if key != "name"}
+        prior = results.get(record["name"])
+        if "url" not in stored and "lastUrl" not in stored and isinstance(prior, dict):
+            url = prior.get("url") or prior.get("lastUrl")
+            if url:
+                stored["lastUrl"] = url  # the last GitHub run stays known after a local run
+        results[record["name"]] = stored
     state["qualityResults"] = results
 
 
@@ -5403,7 +5466,7 @@ def cmd_status(root):
         return "No workflow state."
     config = load_config(root)
     late = late_reviews(root, config, state)
-    extra = quality_status_lines(state) + agent_status_lines(config, state)
+    extra = quality_status_lines(config, state) + agent_status_lines(config, state)
     if is_feature(state):
         return "\n".join([feature_status(root, state)] + late + extra)
     return "\n".join([json.dumps(dict(state, lateReviews=late) if late else state, indent=2)] + extra)
@@ -5461,11 +5524,25 @@ def _waived_text(entry):
     return str(entry)
 
 
-def quality_status_lines(state):
-    """Lines of /status on quality gates: one per gate from the last run, then the waived gates. Reads state
-    only; never raises."""
+def _ran_text(record):
+    """Where a stored result ran, the address of the gate's last GitHub run and why a fallback happened, each led
+    by ", "."""
+    parts = []
+    if record.get("ranOn"):
+        parts.append("ran on GitHub" if record["ranOn"] == "github" else "ran locally")
+    url = record.get("url") or record.get("lastUrl")
+    if url:
+        parts.append("last GitHub run %s" % url)
+    if record.get("githubReason"):
+        parts.append("GitHub gave no result: %s" % _one_line(str(record["githubReason"])).rstrip("."))
+    return "".join(", " + part for part in parts)
+
+
+def quality_status_lines(config, state):
+    """Lines of /status on quality gates: one per gate from the last run, then the waived gates. Never raises."""
     try:
         lines = []
+        places = has_github_gates(config)
         results = state.get("qualityResults")
         for name, record in (results.items() if isinstance(results, dict) else []):
             if not isinstance(record, dict):
@@ -5473,7 +5550,8 @@ def quality_status_lines(state):
             where = "phase %s" % record.get("phase")
             if record.get("stepId") is not None:
                 where += ", step %s" % record["stepId"]
-            lines.append("quality: %s %s (%s)" % (name, _result_text(record), where))
+            lines.append("quality: %s %s (%s)%s" % (
+                name, _result_text(record), where, _ran_text(record) if places else ""))
         waived = state.get("qualityWaived")
         for entry in (waived if isinstance(waived, list) else []):
             lines.append("quality waived: %s" % _waived_text(entry))
@@ -5644,16 +5722,21 @@ def quality_list_lines(root, config, state):
     if not gates:
         return ["No quality gates are configured (see docs/quality-gates.md)."]
     lines = ["Quality gates (%d, in the order they run):" % len(gates)]
+    places, mode = has_github_gates(config), current_mode(config, state)
     for name, gate in gates.items():
         if not isinstance(gate, dict):
             lines.append("  %s: invalid (a gate must be an object)" % name)
             continue
         phases = gate.get("phases", DEFAULT_GATE_PHASES)
         last = results.get(name)
-        lines.append("  %s: phases %s, level %s, steps %s, last result: %s" % (
+        runs = ""
+        if places:
+            runs = "runs on GitHub, " if gate_place(gate, mode) == "github" else "runs locally, "
+        lines.append("  %s: phases %s, level %s, steps %s, %slast result: %s%s" % (
             name, ", ".join(map(str, phases)) if isinstance(phases, list) else str(phases),
-            gate.get("level", "block"), gate.get("steps", "each"),
-            _result_text(last) if isinstance(last, dict) else "not run"))
+            gate.get("level", "block"), gate.get("steps", "each"), runs,
+            _result_text(last) if isinstance(last, dict) else "not run",
+            _ran_text(last) if places and isinstance(last, dict) else ""))
     return lines
 
 
@@ -5847,10 +5930,10 @@ def manual_run_text(config, runs):
     """The output of `quality run`: a line per gate, then the end of the output of each gate that did not pass."""
     lines = ["Quality gates run now, outside the workflow (nothing was recorded):"]
     lines += [manual_gate_line(record) for record, _ in runs]
-    failing = [(r, o.rstrip("\n")) for r, o in runs if r["result"] in ("fail", "warn", "broken")]
-    shares = _shares([len(o) for _, o in failing], config.get("maxOutputChars", 4000))
+    failing = [(r, o) for r, o in runs if r["result"] in ("fail", "warn", "broken")]
+    shares = _shares([len(o.rstrip("\n")) for _, o in failing], config.get("maxOutputChars", 4000))
     for (record, output), share in zip(failing, shares):
-        lines += ["", "### %s (%s)" % (record["name"], _gate_exit(record)), _clip_tail(output, share)]
+        lines += ["", "### %s (%s)" % (record["name"], _gate_exit(record)), clip_output(output, share)]
     return "\n".join(lines)
 
 

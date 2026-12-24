@@ -10,6 +10,7 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 - The Stop hook runs the gates that the mode sends to GitHub: it pushes a snapshot to a temporary branch, runs the local gates meanwhile and reads the results. No result pauses the run by default. Each gate result records `ranOn` and, for GitHub, `url`. See [Running and waiting](docs/github-gates.md#running-and-waiting).
 - With `quality.github.onUnavailable` `"local"`, a gate that gets no result from GitHub runs its `command` locally, and its record keeps the reason. See [When GitHub gives no result](docs/github-gates.md#when-github-gives-no-result).
 - When the quality mode sends a gate to GitHub, `/sl-go` requires personal consent (`quality.github.allowPush` in `config.local.json`), `gh`, a git work tree and the configured remote. See [Consent](docs/github-gates.md#consent).
+- When a gate has a `github` block, `run/quality.md`, `/sl-status`, `/sl-quality` and the gate list of the agent show where each gate runs or ran. The failed jobs of a GitHub gate share the message limit. See [Where a gate ran](docs/github-gates.md#where-a-gate-ran).
 - `/sl-quality mode` shows where the gates run and switches the mode, for the run or in `config.local.json`. Claude may run it in the chat that owns the run, not in a subagent. See [Switching the mode](docs/github-gates.md#switching-the-mode).
 
 ### Fixed

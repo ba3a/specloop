@@ -144,6 +144,16 @@ With `failFast`, the first failing `block` gate, local or GitHub, ends the waiti
 
 Each result records `ranOn` (`"local"` or `"github"`) and, for GitHub, `url`, the address of the run. The log `run/quality/<gate>.log` of a GitHub gate holds that address, the files that were left out of the snapshot because they were untracked before the run, the output of each failed job (from `logFrom`, else the last 200 lines) and the notes of the cleanup, such as a branch that was not deleted.
 
+## Where a gate ran
+
+When a gate has a `github` block, these texts name the place:
+
+- The `{quality_gates}` list that the agent sees marks the gates that run on GitHub.
+- `run/quality.md` has a `Ran on` column: `local`, or `GitHub` with the address of the run. A fallback adds the reason.
+- `/sl-status` and `/sl-quality` show where each gate ran last, the address of its last GitHub run and the reason of a fallback. `/sl-quality` also shows where each gate runs in the effective mode. The address stays after a later local run, as `lastUrl` in `state.json`.
+
+In a failure message, the failed jobs of a GitHub gate share that gate's part of `maxOutputChars`, so a long log does not hide another job. `run/last-failure.md` and the gate log hold the full text.
+
 ## When GitHub gives no result
 
 `quality.github.onUnavailable` chooses what follows:

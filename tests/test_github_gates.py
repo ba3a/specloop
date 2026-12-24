@@ -1838,6 +1838,94 @@ class StopTest(SessionProject, GateProject):
                 self.stop()
         self.assertNotIn(self.BRANCH, self.refs())
 
+    def long_log_of_two_failed_jobs(self, **gate):
+        record = self.github_run(5, [job("a", "failure"), job("b", "failure")], conclusion="failure")
+        self.runs([], [record])
+        self.fake.answer("GET actions/jobs/0/logs", {"text": "long line\n" * 150 + "END OF A\n"})
+        self.fake.answer("GET actions/jobs/1/logs", {"text": "boom in b\n"})
+        self.start({"g": self.remote_gate("*", **gate)})
+        config = self.read(os.path.join(self.base, "config.json"))
+        self.write_json("config.json", dict(json.loads(config), maxOutputChars=600))
+        return record
+
+    def test_a_long_job_log_cannot_hide_another_failed_job(self):
+        record = self.long_log_of_two_failed_jobs()
+        reason = self.stop()["reason"]
+        for text in (record["html_url"], "### Job a", "END OF A", "### Job b", "boom in b"):
+            self.assertIn(text, reason)
+        details = reason[reason.index("Quality gates failed"):reason.index("\n\nKeep working")]
+        self.assertLessEqual(len(details), 600)
+        self.assertLess(details.count("long line"), 60)
+        full = self.read(self.run_path("last-failure.md"))
+        self.assertEqual(150, full.count("long line"))
+        self.assertEqual(150, self.log("g").count("long line"))
+
+    def test_a_warning_in_the_report_shows_every_failed_job(self):
+        self.long_log_of_two_failed_jobs(level="warn")
+        self.stop()
+        report = self.read(self.run_path("quality.md"))
+        warning = report[report.index("## Warning: g"):]
+        for text in ("### Job a", "END OF A", "### Job b", "boom in b"):
+            self.assertIn(text, warning)
+        self.assertLess(warning.count("long line"), 60)
+
+    def test_the_report_status_and_overview_name_where_each_gate_ran(self):
+        record = self.github_passes()
+        self.start({"remote": self.remote_gate(), "local": {"command": "exit 0"}})
+        self.stop()
+        url = record["html_url"]
+        report = self.read(self.run_path("quality.md"))
+        self.assertIn("| Gate | Result | Duration | Metric | Ran on |", report)
+        self.assertRegex(report, r"\| remote \| pass \|.*\| GitHub, %s \|" % url)
+        self.assertRegex(report, r"\| local \| pass \|.*\| local \|")
+        status = workflow.cmd_status(self.root)
+        self.assertRegex(status, r"quality: remote pass .*ran on GitHub, last GitHub run %s" % url)
+        self.assertRegex(status, r"quality: local pass .*ran locally")
+        overview = workflow.quality_overview(self.root, self.config())
+        self.assertRegex(overview, r"remote: .*runs on GitHub, .*ran on GitHub, last GitHub run %s" % url)
+        self.assertRegex(overview, r"local: .*runs locally, .*ran locally")
+        # a later local run keeps the address of the last GitHub run
+        workflow.update_state(self.root, lambda s: s.update(qualityMode="local"))
+        self.rerun()
+        self.assertIn("ran locally, last GitHub run %s" % url, workflow.cmd_status(self.root))
+        overview = workflow.quality_overview(self.root, self.config())
+        self.assertRegex(overview, r"remote: .*runs locally, .*ran locally, last GitHub run %s" % url)
+
+    def test_a_fallback_is_noted_in_the_report_and_status(self):
+        record = self.github_run(5, [job("a", "cancelled")], conclusion="cancelled")
+        self.runs([], [record])
+        self.start_fallback({"g": self.remote_gate(command="exit 0")})
+        self.stop()
+        report = self.read(self.run_path("quality.md"))
+        self.assertIn("| local; GitHub gave no result: ", report)
+        status = workflow.cmd_status(self.root)
+        self.assertIn("ran locally, last GitHub run %s, GitHub gave no result: " % record["html_url"], status)
+        self.assertIn("cancelled", status)
+
+    def test_a_fallback_that_ran_nothing_keeps_its_note_in_the_report(self):
+        record = {"name": "g", "result": "broken", "githubReason": "no run found"}
+        config = {"quality": {"gates": {"g": self.remote_gate()}}}
+        report = workflow.quality_report(config, {"phase": "implement"}, [record], {})
+        self.assertIn("| -; GitHub gave no result: no run found |", report)
+
+    def test_without_github_blocks_the_texts_are_as_before(self):
+        self.start({"g": {"command": "exit 0"}})
+        self.stop()
+        report = self.read(self.run_path("quality.md"))
+        self.assertIn("| Gate | Result | Duration | Metric |\n|------|--------|----------|--------|\n", report)
+        self.assertIn("quality: g pass (phase implement)\n", workflow.cmd_status(self.root) + "\n")
+        self.assertIn("steps each, last result: pass\n",
+                      workflow.quality_overview(self.root, self.config()) + "\n")
+        self.assertIn("- `g` (block): `exit 0`", workflow.quality_gates_text(self.config(), dict(self.state(), phase="implement")))
+
+    def test_the_agent_text_marks_the_gates_that_run_on_github(self):
+        self.start({"remote": self.remote_gate(), "local": {"command": "exit 0"}})
+        text = workflow.quality_gates_text(self.config(), self.state())
+        self.assertIn("- `remote` (block, runs on GitHub): `exit 1`", text)
+        self.assertIn("- `local` (block): `exit 0`", text)
+        state = dict(self.state(), qualityMode="local")
+        self.assertNotIn("GitHub", workflow.quality_gates_text(self.config(), state))
+
     def test_without_a_github_gate_gh_is_never_called(self):
         self.start({"g": {"command": "exit 0"}})
         with mock.patch.object(workflow, "GithubSession") as session:

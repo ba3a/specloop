@@ -77,7 +77,7 @@ Each gate's complete output is written to `.claude/specloop/run/quality/<gate>.l
 
 ### Results file
 
-After each gate run, `.claude/specloop/run/quality.md` is rewritten from that run's results: a table with one row per gate that ran (name, `result`, duration and the metric value, or `-` when the gate has none), then, for each `warn` result, a section with the end of its output, bounded by `maxOutputChars` across all warnings, then, for each [ratchet](#existing-problems) gate, its baseline or the note that it has none, then the changes a person [accepted](#accepting-changes). The reviewer reads this file. It is written together with `qualityResults`, so a dropped result writes nothing, and a run without gates never creates it.
+After each gate run, `.claude/specloop/run/quality.md` is rewritten from that run's results: a table with one row per gate that ran (name, `result`, duration and the metric value, or `-` when the gate has none, and [where it ran](github-gates.md#where-a-gate-ran) when a gate has a `github` block), then, for each `warn` result, a section with the end of its output, bounded by `maxOutputChars` across all warnings, then, for each [ratchet](#existing-problems) gate, its baseline or the note that it has none, then the changes a person [accepted](#accepting-changes). The reviewer reads this file. It is written together with `qualityResults`, so a dropped result writes nothing, and a run without gates never creates it.
 
 In a feature-mode run, `run/quality.md` and `run/quality/` move to `run/steps/<id>/` when the step finishes, with the step's review files; the next step starts without them. In single mode they stay in `run/`.
 
@@ -328,7 +328,7 @@ The shipped `review.md` and `step-review.md` tell the reviewer to read `run/qual
 
 `/sl-quality` with no argument is a read-only overview. It prints:
 
-- every merged gate in the order it runs, with its phases, level, steps and last result from `qualityResults` in `state.json` (with the metric value, and the reason of a broken or skipped gate), or `not run`;
+- every merged gate in the order it runs, with its phases, level, steps and last result from `qualityResults` in `state.json` (with the metric value, and the reason of a broken or skipped gate), or `not run`, and, when a gate has a `github` block, [where each gate runs and ran](github-gates.md#where-a-gate-ran);
 - the [validation](#validation) errors, if any;
 - a warning when `quality.timeoutSec` is above the budget in force (see [Time budget](#time-budget)). It names the install command that fixes it: `python install.py <project>` from the specloop clone, with the options recorded by the installer (`--scope`, `--no-gitignore`) when there are any;
 - the programs gates start that cannot be found. specloop judges the first word of each command (leading `VAR=value` words are skipped) with `shutil.which`; shell builtins and keywords are not judged, and a path such as `./gradlew` counts as found when the file exists in the project. The check uses the `PATH` of the command, which may differ from the shell the gate runs in, so treat it as a hint.
