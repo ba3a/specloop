@@ -198,7 +198,7 @@ footer .wrap { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space
     <div>
       <div class="eyebrow">For Claude Code</div>
       <h1>Write the spec.<br><em>Go make tea.</em><br>Come back to reviewed commits.</h1>
-      <p class="lead">specloop turns Claude Code into a spec-driven <b>plan → implement → review</b> loop. Claude cannot say “done” until the tests pass and a reviewer approves the diff. You stop babysitting the chat.</p>
+      <p class="lead">specloop turns Claude Code into a spec-driven <b>plan → implement → review</b> loop. Claude cannot say “done” until your tests and linters pass and a reviewer approves the diff. You stop babysitting the chat.</p>
       <div class="cta">
         <a class="btn primary" href="https://github.com/ba3a/specloop">Get it on GitHub →</a>
         <a class="btn" href="#start">Install in 30 seconds</a>
@@ -275,8 +275,8 @@ footer .wrap { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space
       <div class="card">
         <div class="phase-name">02 · implement</div>
         <h3>Test-first implementation</h3>
-        <p class="muted">Free to edit the code. Your linters and coverage can join as quality gates.</p>
-        <div class="gate"><b>Gate:</b> your test command exits 0</div>
+        <p class="muted">Free to edit the code.</p>
+        <div class="gate"><b>Gate:</b> your test command and quality gates pass</div>
       </div>
       <div class="card">
         <div class="phase-name">03 · review</div>
@@ -285,6 +285,7 @@ footer .wrap { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space
         <div class="gate"><b>Gate:</b> <code>VERDICT: APPROVE</code></div>
       </div>
     </div>
+    <p class="flow-note">Quality gates are your linter, type checker, tests or coverage report, each a named command. Every failing gate is reported in one message, with the end of its output.</p>
     <p class="flow-note">Big spec? <code>/sl-feature</code> splits it into steps. Each step runs implement → review in fresh subagents and ends in its own commit on a dedicated branch. If a step shows the plan is wrong, the remaining steps get replanned.</p>
   </div>
 </section>
@@ -300,7 +301,7 @@ footer .wrap { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space
     <ol class="timeline">
       <li class="you"><time>14:00</time>You write <code>specs/password-reset.md</code>: goal, requirements, acceptance criteria.</li>
       <li class="you"><time>14:10</time><code>/sl-feature</code>, <code>/sl-go</code>. A planner splits it into 5 steps. You skim, approve.</li>
-      <li><time>14:12</time>Step 1: implement, tests go green, reviewer approves, committed.</li>
+      <li><time>14:12</time>Step 1: implement, tests and linter go green, reviewer approves, committed.</li>
       <li><time>14:40</time>Step 3: reviewer catches a token that can be reused. Back to implement. Fixed, approved, committed.</li>
       <li><time>15:20</time>Last step committed. Run is <code>done</code>.</li>
       <li class="you"><time>15:25</time>You're back with your tea. One branch, five reviewed commits. You open the PR.</li>
@@ -344,13 +345,16 @@ new one through a link sent by email.
     <h2>Guard rails, so “unattended” doesn't mean “unsupervised”.</h2>
     <div class="grid">
       <div class="card"><div class="ico">🚧</div><h3>Hard gates</h3><p>Phases complete on exit codes and verdicts, not on Claude's opinion of its own work.</p></div>
-      <div class="card"><div class="ico">🔍</div><h3>Independent review</h3><p>Review runs in a fresh subagent that never saw the implementation chat. It reads the diff, not the excuses.</p></div>
-      <div class="card"><div class="ico">🧪</div><h3>Quality gates</h3><p>Plug in your linter, tests and coverage as named gates. All failures are reported at once.</p></div>
-      <div class="card"><div class="ico">🔒</div><h3>Never pushes</h3><p><code>git push</code> and PR creation are blocked until the work is done. Opening the PR stays your call.</p></div>
+      <div class="card"><div class="ico">🔍</div><h3>Independent review</h3><p>Review runs in a fresh subagent (<code>specloop-reviewer</code>, installed with the kit) that never saw the implementation chat. It reads the diff, not the excuses.</p></div>
+      <div class="card"><div class="ico">🧪</div><h3>Quality gates</h3><p>Your linter, type checker, tests and coverage as named gates, with optional thresholds such as “coverage ≥ 80”. <code>/sl-quality init</code> sets them up from presets for Kotlin, Java, Python, Node, Go and Rust.</p></div>
+      <div class="card"><div class="ico">🛡️</div><h3>No gaming the gates</h3><p>Tool configs are fingerprinted, and new <code># noqa</code> or <code>@Suppress</code> lines fail the gate. Only you can accept an exception, with <code>/sl-quality accept</code>.</p></div>
+      <div class="card"><div class="ico">📉</div><h3>Legacy code welcome</h3><p>A ratchet gate passes when a number is no worse than before the run. Old warnings don't block new work.</p></div>
+      <div class="card"><div class="ico">🔒</div><h3>Pushes only if you ask</h3><p>Claude's <code>git push</code> and PR creation are blocked until the work is done. specloop itself pushes only when you turn GitHub gates on, and then only to a temporary branch. Opening the PR stays your call.</p></div>
+      <div class="card"><div class="ico">☁️</div><h3>Slow test suite?</h3><p>Run quality gates on GitHub Actions while the others run on your machine.</p></div>
+      <div class="card"><div class="ico">🎚️</div><h3>Right model per phase</h3><p>Named tiers (<code>light</code>, <code>standard</code>, <code>heavy</code>) pick the model and effort of each delegated phase, with a strong reviewer. A run that stalls or keeps getting rejected moves up to the next tier by itself.</p></div>
       <div class="card"><div class="ico">🧾</div><h3>One commit per step</h3><p>Feature mode leaves a clean branch: one reviewed, tested commit per planned step. Easy to read, easy to revert.</p></div>
-      <div class="card"><div class="ico">🛟</div><h3>Can't run away</h3><p>After 15 blocked stops the run stalls and waits for you. A crash in specloop never breaks your session.</p></div>
-      <div class="card"><div class="ico">💸</div><h3>No extra bill</h3><p>It's hooks and slash commands inside your normal Claude Code session. Your subscription, no API keys, no orchestrator.</p></div>
-      <div class="card"><div class="ico">🪶</div><h3>Tiny and portable</h3><p>Pure Python standard library, 3.8+. CLI, desktop app or IDE. macOS, Linux and Windows.</p></div>
+      <div class="card"><div class="ico">🛑</div><h3>Can't run away</h3><p>After 15 blocked stops the run stalls and waits for you. A crash in specloop never breaks your session.</p></div>
+      <div class="card"><div class="ico">📦</div><h3>Tiny, portable, no extra bill</h3><p>Hooks and slash commands in your normal Claude Code session: your subscription, no API keys, no external orchestrator. Pure Python standard library, 3.8+, on macOS, Linux and Windows.</p></div>
     </div>
   </div>
 </section>
@@ -360,13 +364,13 @@ new one through a link sent by email.
   <div class="wrap">
     <div class="eyebrow">Dogfooding</div>
     <h2>specloop is built by specloop.</h2>
-    <p class="lead">Since feature mode landed, new specloop features are written as specs and run through specloop itself. The installed copy in the repo plans, implements, reviews and commits the next version of the kit.</p>
+    <p class="lead">Since feature mode landed, new specloop features are written as specs and run through specloop itself. The copy installed in the repository plans, implements, reviews and commits the next version of the kit, held by its own quality gates: ruff, mypy, a rules checker and the test suite.</p>
 
     <div class="stats">
-      <div class="stat"><b>3</b><span>releases in 3 days: 0.2.0, 0.2.1, 0.3.0</span></div>
-      <div class="stat"><b>14</b><span>commits authored by feature-mode steps for one spec</span></div>
-      <div class="stat"><b>12 → 14</b><span>steps: the run replanned itself mid-way</span></div>
-      <div class="stat"><b>500+</b><span>unit tests guarding the engine</span></div>
+      <div class="stat"><b>23</b><span>steps planned for one spec: quality gates, built in 4 days</span></div>
+      <div class="stat"><b>9</b><span>times the reviewer sent a step of that run back to implement</span></div>
+      <div class="stat"><b>12 → 14</b><span>steps: the update checker's run replanned itself midway</span></div>
+      <div class="stat"><b>950+</b><span>unit tests guarding the engine and the installer</span></div>
     </div>
 
     <p class="muted">The real <code>git log</code> of the update checker, built from <code>specs/update-checker.md</code>:</p>
@@ -401,7 +405,7 @@ new one through a link sent by email.
     <div>
       <div class="eyebrow">Quick start</div>
       <h2>Install into any project.</h2>
-      <p class="lead">You need Claude Code, Python 3.8+, git and <code>sh</code> (Git Bash on Windows). The installer copies the kit into your project's <code>.claude/</code> and never touches your own settings.</p>
+      <p class="lead">You need Claude Code, Python 3.8+, git and <code>sh</code> (Git Bash on Windows). The installer copies the kit into your project's <code>.claude/</code>, detects your test command and never touches your own settings.</p>
       <p class="muted">Then start a <b>new</b> Claude Code session in the project. Updates are one command: <code>/sl-update</code>.</p>
     </div>
 <pre class="code"><span class="m"># once</span>
@@ -409,7 +413,10 @@ git clone https://github.com/ba3a/specloop.git ~/tools/specloop
 ~/tools/specloop/install.sh ~/code/my-project
 <span class="m"># Windows: install.cmd C:\code\my-project</span>
 
-<span class="m"># in Claude Code, one reviewable diff</span>
+<span class="m"># in Claude Code, optional: add linters as gates</span>
+<span class="p">/sl-quality</span> init
+
+<span class="m"># one reviewable diff</span>
 <span class="p">/sl-spec</span> specs/login.md
 <span class="p">/sl-go</span>
 
@@ -425,11 +432,13 @@ git clone https://github.com/ba3a/specloop.git ~/tools/specloop
   <div class="wrap" style="max-width:780px">
     <div class="eyebrow">FAQ</div>
     <h2>Questions people ask</h2>
-    <details><summary>Does it cost extra?</summary><p>No. specloop is hooks and slash commands running inside your normal Claude Code session, so it uses your existing subscription. There is no separate service and no API key.</p></details>
-    <details><summary>Will it push to my repo or open PRs?</summary><p>Never. Pushing and PR commands are blocked while a run is active, and specloop itself never pushes. You review the branch and open the PR yourself.</p></details>
-    <details><summary>What if it gets stuck in a loop?</summary><p>After 15 blocked stops (configurable) the run goes to <code>stalled</code> and Claude is allowed to stop. <code>/sl-go</code> resumes, <code>/sl-pause</code> lets you talk to Claude in between, <code>/sl-advance</code> force-passes a phase.</p></details>
-    <details><summary>Can I change the phases?</summary><p>Yes. The phases are a configurable graph. Add a lint phase, drop review, write your own phase instructions in <code>overrides/</code>. Your config is never overwritten on update.</p></details>
-    <details><summary>Does it work with my stack?</summary><p>If your tests run from a shell command, yes. specloop doesn't care about the language: the gate is an exit code.</p></details>
+    <details><summary>Does it cost extra?</summary><p>No. specloop is hooks and slash commands running inside your normal Claude Code session, so it uses your existing subscription. There is no separate service and no API key. GitHub gates, if you turn them on, use your GitHub Actions usage in a private repository.</p></details>
+    <details><summary>Will it push to my repo or open PRs?</summary><p>It opens no PRs. Claude's push and PR commands are blocked while a run is active. specloop itself pushes only when you turn GitHub gates on, and then only to a temporary branch that it deletes afterwards. In a public repository that snapshot is public, and deleting the branch does not reliably remove it. You review the branch and open the PR yourself.</p></details>
+    <details><summary>What if it gets stuck in a loop?</summary><p>After 15 blocked stops (configurable) the run goes to <code>stalled</code> and Claude is allowed to stop. <code>/sl-go</code> resumes, <code>/sl-pause</code> lets you talk to Claude in between, and <code>/sl-advance</code> force-passes a phase.</p></details>
+    <details><summary>Can I change the phases?</summary><p>Yes. The phases are a configurable graph. Add or drop a phase, attach quality gates to any phase that may edit code, or write your own phase instructions in <code>overrides/</code>. Your config is never overwritten on update.</p></details>
+    <details><summary>Does it work with my stack?</summary><p>If your tests run from a shell command, yes. specloop doesn't care about the language: a gate is an exit code, optionally with a number read from the output. The installer detects Gradle, Maven, npm, pytest, Go, Cargo and .NET tests, and <code>/sl-quality init</code> ships presets for Kotlin, Java, Python, Node, Go and Rust.</p></details>
+    <details><summary>Can't Claude just loosen the linter config?</summary><p>No. The files a gate depends on, and the gate definitions themselves, are fingerprinted when the run starts. A change fails the gate, even one made through the shell. New lines that match a forbidden pattern, such as <code># noqa</code>, fail it too. Only you can allow an exception, with <code>/sl-quality accept</code>, and the reviewer sees what you allowed.</p></details>
+    <details><summary>My project already has lint warnings. Will every run fail?</summary><p>No. Use the tool's own baseline, check only the files the run changed with <code>{changed_files}</code>, or set a gate to <code>ratchet</code>: it then passes when the number is no worse than before the run.</p></details>
     <details><summary>Windows?</summary><p>Yes. Hooks run through Git Bash, and there is an <code>install.cmd</code> wrapper.</p></details>
   </div>
 </section>
