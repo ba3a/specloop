@@ -17,8 +17,8 @@ Manual commands (used by slash commands):
     engine.py reset              delete state and run artifacts
     engine.py update [check|skip|never]
                                  check for kit updates now and report, skip or silence them
-    engine.py quality [run|init|accept]
-                                 list the quality gates, or run, set up or accept them
+    engine.py quality [run|init|mode|accept]
+                                 list the quality gates, or run, set up, place or accept them
     engine.py update-check       background update check (run detached; prints nothing)
 
 Configuration is layered, later layers winning in a deep merge:
@@ -2811,7 +2811,9 @@ def is_protected_path(config, rel):
     return False
 
 
-GUARDED_COMMANDS = re.compile(r"""run\.sh["']?\s+(?:advance\b|quality\s+accept\b)""")
+# The patterns also match a quoted argument: the shell removes the quotes before the engine reads it.
+GUARDED_COMMANDS = re.compile(r"""run\.sh["']?\s+["']?(?:advance\b|quality["']?\s+["']?accept\b)""")
+MODE_COMMAND = re.compile(r"""run\.sh["']?\s+["']?quality["']?\s+["']?mode\b""")
 
 
 def protected_fingerprint(root, key):
@@ -4151,11 +4153,16 @@ def agent_call_rewrite(config, state, tool_input):
 
 def handle_pretool(root, hook_input):
     state = load_state(root)
+    tool = hook_input.get("tool_name", "")
+    tool_input = hook_input.get("tool_input") or {}
+    command = tool_input.get("command") if tool == "Bash" else None
+    switches_mode = isinstance(command, str) and MODE_COMMAND.search(command) is not None
+    if switches_mode and hook_input.get("agent_id"):  # whatever the status: the choice outlives a pause
+        return deny("'run.sh quality mode' is not for subagents: it changes where the gates run. Report back to "
+                    "the main chat instead.")
     if not state or state.get("status") != "active":
         return None
     config = load_config(root)
-    tool = hook_input.get("tool_name", "")
-    tool_input = hook_input.get("tool_input") or {}
     phase = state["phase"]
     owner = is_owner(state, hook_input)
 
@@ -4196,6 +4203,9 @@ def handle_pretool(root, hook_input):
 
     if tool == "Bash":
         command = tool_input.get("command", "")
+        if switches_mode and not owner:
+            return deny("'run.sh quality mode' belongs to the chat that drives the workflow. Run %s here to take "
+                        "it over." % cmd_name(config, "go"))
         if isinstance(command, str) and GUARDED_COMMANDS.search(command):
             return deny("only the user may run 'run.sh advance' and 'run.sh quality accept'. Ask them to type %s or %s." % (
                 cmd_name(config, "advance"), cmd_name(config, "quality accept")))
@@ -4285,6 +4295,9 @@ def workflow_context(root, event, state, hook_input):
             return {"systemMessage": notice,
                     "hookSpecificOutput": {"hookEventName": event, "additionalContext": notice}}
         text = header(state, config)
+        if any(gate_place(gate, "github") == "github" for gate in quality_gates(config).values()):
+            text += ("\n[specloop] Quality gates can run on GitHub. If the user asks to change where they run, run "
+                     "`sh .claude/specloop/run.sh quality mode local|github|mixed` (add --save to keep it).")
         if is_delegated(config, state):
             text += ("\n[specloop] Phase '%s' is delegated: start one subagent (subagent_type %s) with the phase brief, "
                      "relay a short summary, and finish your turn; do not do the phase's work yourself. If the "
@@ -4781,10 +4794,11 @@ def quality_tool_lines(root, config):
 def quality_usage(config):
     quality = cmd_name(config, "quality")
     return "\n".join([
-        "Usage: %s [run [gate...]|init [preset]|accept]" % quality,
+        "Usage: %s [run [gate...]|init [preset]|mode [local|github|mixed [--save]]|accept]" % quality,
         "  %s                  list the gates, their last results and problems with the setup" % quality,
         "  %s run [gate...]    run gates now, outside the workflow" % quality,
         "  %s init [preset]    set up gates for this project" % quality,
+        "  %s mode [local|github|mixed [--save]]   show or change where the gates run" % quality,
         "  %s accept           accept changes to protected files, the quality block and forbidden lines" % quality,
     ])
 
@@ -5070,7 +5084,70 @@ def quality_init(root, config, args):
     return "\n".join(lines).rstrip()
 
 
-QUALITY_FORMS = {"accept": quality_accept, "init": quality_init, "run": quality_run}  # form -> handler
+def mode_overview(root, config):
+    try:
+        state = load_state(root) or {}
+    except Exception:  # an unreadable state must not hide the setup
+        state = {}
+    mode, source = effective_mode(root, config, state)
+    lines = ["Quality mode: %s (from %s)." % (mode, source)]
+    reason = unreadable_quality(config)
+    if reason:
+        return "\n".join(lines + ["The gates cannot be listed: %s." % reason])
+    gates = quality_gates(config)
+    if not gates:
+        return "\n".join(lines + ["No quality gates are configured (see docs/quality-gates.md)."])
+    lines.append("Where each gate runs:")
+    lines += ["  %s: %s" % (name, "GitHub" if gate_place(gate, mode) == "github" else "local")
+              for name, gate in gates.items()]
+    return "\n".join(lines)
+
+
+def quality_mode(root, config, args):
+    """/sl-quality mode [local|github|mixed [--save]]: show or change where the gates run. During a run the choice
+    goes to state.qualityMode, and with --save to config.local.json too; without a run it goes to that file."""
+    words = [a for a in args if a != "--save"]
+    save = len(words) != len(args)
+    if not args:
+        return mode_overview(root, config)
+    if len(words) != 1 or words[0] not in QUALITY_MODES:
+        return quality_usage(config)
+    mode = words[0]
+    state = load_state(root) or {}
+    running = state.get("status") in RUNNING_STATUSES
+    save = save or not running
+    if save:  # before the environment checks, which treat an unusable file as empty
+        error = set_local_value(root, ("quality", "mode"), mode, write=False)
+        if error:
+            return error
+    pushed = [name for name, gate in quality_gates(config).items() if gate_place(gate, mode) == "github"]
+    errors = _push_errors(root, config, pushed, mode, cmd_name(config, "quality mode")) if pushed else []
+    if errors:
+        return "\n".join(["Nothing was changed:"] + ["- " + e for e in errors])
+    lines = []
+    if save:
+        error = set_local_value(root, ("quality", "mode"), mode)
+        if error:
+            return error
+        lines.append("Quality mode %s saved in %s." % (mode, _rel("config.local.json")))
+    if not running:
+        return "\n".join(lines)
+
+    def apply(current):
+        if current.get("status") not in RUNNING_STATUSES:
+            raise Unchanged(["The run ended while the command ran, so its mode was not set."])
+        current["qualityMode"] = mode
+        add_history(current, None, phase=current.get("phase"), result="quality mode %s" % mode)
+        text = ["Quality mode %s for this run. It applies from the next Stop." % mode]
+        if seconds_since((current.get("gate") or {}).get("at")) < stop_limit(config):
+            text.append("The check that is running now is not interrupted.")
+        return text
+
+    return "\n".join(lines + update_state(root, apply))
+
+
+QUALITY_FORMS = {"accept": quality_accept, "init": quality_init, "mode": quality_mode,
+                 "run": quality_run}  # form -> handler
 
 
 def cmd_quality(root, args):
@@ -5259,9 +5336,9 @@ def apply_update(root, config):
     return True, "\n".join(lines)
 
 
-def set_update_mode_off(root):
-    """Set update.mode to 'off' in config.local.json, keeping its other keys. Return an error text
-    (and write nothing) when the file exists but cannot be used as it is."""
+def set_local_value(root, keys, value, write=True):
+    """Set one nested key of config.local.json, keeping the others. Return an error text (and write nothing) when
+    the file exists but cannot be used as it is. With write=False, only check that."""
     path = _path(root, "config.local.json")
     try:
         with open(path, encoding="utf-8") as f:
@@ -5272,11 +5349,18 @@ def set_update_mode_off(root):
         return "%s is not valid JSON (%s). Fix it first; nothing was changed." % (_rel("config.local.json"), e)
     if not isinstance(local, dict):
         return "%s is not a JSON object. Fix it first; nothing was changed." % _rel("config.local.json")
-    if not isinstance(local.get("update"), dict):
-        local["update"] = {}
-    local["update"]["mode"] = "off"
-    os.makedirs(_path(root), exist_ok=True)
-    atomic_write(path, json.dumps(local, indent=2, ensure_ascii=False) + "\n")
+    node = local
+    for depth, key in enumerate(keys[:-1], 1):
+        if node.get(key) is None:
+            node[key] = {}
+        node = node[key]
+        if not isinstance(node, dict):
+            return "\"%s\" in %s is not a JSON object. Fix it first; nothing was changed." % (
+                ".".join(keys[:depth]), _rel("config.local.json"))
+    node[keys[-1]] = value
+    if write:
+        os.makedirs(_path(root), exist_ok=True)
+        atomic_write(path, json.dumps(local, indent=2, ensure_ascii=False) + "\n")
     return None
 
 
@@ -5300,7 +5384,7 @@ def cmd_update(root, args):
         return "\n".join(["[specloop] Update check:"] + lines)
     if action in ("skip", "never"):
         if action == "never":
-            error = set_update_mode_off(root)
+            error = set_local_value(root, ("update", "mode"), "off")
             if error:
                 return "[specloop] " + error
         version = available_version(root, source, load_update_state(root))

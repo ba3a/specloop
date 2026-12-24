@@ -38,9 +38,13 @@ While the owner's run is `active` in a delegated phase with [agent settings](age
 
 ## Commands only the user may run
 
-While a run is `active`, in any chat, PreToolUse denies Bash commands that contain `run.sh advance` or `run.sh quality accept` (whatever the whitespace between the words). The reason says that only the user may run them and names `/sl-advance` and `/sl-quality accept`. Other forms, such as `run.sh quality run` and `run.sh status`, stay allowed. The `advance` command template keeps `disable-model-invocation: true`, so Claude cannot invoke it as a slash command either.
+While a run is `active`, in any chat, PreToolUse denies Bash commands that contain `run.sh advance` or `run.sh quality accept` (whatever the whitespace between the words and the quotes around them). The reason says that only the user may run them and names `/sl-advance` and `/sl-quality accept`. Other forms, such as `run.sh quality run` and `run.sh status`, stay allowed. The `advance` command template keeps `disable-model-invocation: true`, so Claude cannot invoke it as a slash command either.
 
 A command template's own `!` line is not a tool call: Claude Code expands it when the user types the command, without calling PreToolUse, so `/sl-advance` and `/sl-quality accept` still work for a person. Unit tests cover the engine side. The Claude Code side needs a signed-in Claude Code CLI and is not tested automatically. To check it by hand in a sandbox project with specloop installed: start a run with `/sl-go`, then type `/sl-advance`. The phase advances, and the denial message never appears. Asking Claude to run `sh .claude/specloop/run.sh advance` itself is denied.
+
+## Switching the quality mode
+
+PreToolUse lets Claude run `run.sh quality mode` in the chat that owns the run, so that you can switch [where gates run](github-gates.md#switching-the-mode) by asking. It denies the command inside a subagent, whatever the status of the workflow, and in another chat while a run is `active`. Quoted arguments are matched too.
 
 ## Steps file protection
 
@@ -53,4 +57,5 @@ On every Stop during a step, before the phase check runs, the engine compares `r
 - [Delegating a phase](delegation.md): `feature.enforceDelegation` denies the main session's edits in delegated phases.
 - [Several chats in one project](multiple-chats.md): which rules apply in other chats.
 - [Quality gates](quality-gates.md): the `protect` and `forbid` keys behind the protected-file denials, and `/sl-quality accept`.
+- [GitHub gates](github-gates.md): the modes that `/sl-quality mode` switches.
 - [Hacks and limitations](limitations.md#pretooluse-is-only-early-feedback): why these denials are only early feedback.

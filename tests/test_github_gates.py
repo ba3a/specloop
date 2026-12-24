@@ -1,5 +1,6 @@
 """Tests for GitHub gates: the effective mode, where a gate runs, and the consent and tools a start needs."""
 
+import json
 import os
 import subprocess
 import sys
@@ -8,7 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from test_quality import GateProject, GithubProject, workflow
+from test_quality import KIT, GateProject, GithubProject, workflow
 
 FAKE_GH = [sys.executable, "fake_gh.py"]
 NO_GH = ["specloop-no-such-gh"]
@@ -194,6 +195,197 @@ class StartChecksTest(ConsentProject):
         gates = list(workflow.quality_gates(config).items())
         self.assertEqual({}, workflow.gate_definition_errors(self.root, config, gates))
         self.assertIn("g", workflow.gate_definition_errors(self.root, config, gates, state))
+
+
+class ModeProject(ConsentProject, GateProject):
+
+    def setUp(self):
+        super().setUp()
+        self.set_gates(dict(self.gate(), plain={"command": "exit 0"}))
+
+    def quality(self, args):
+        return workflow.cmd_quality(self.root, args)
+
+    def local_path(self):
+        return os.path.join(self.base, "config.local.json")
+
+    def local(self):
+        with open(self.local_path(), encoding="utf-8") as f:
+            return json.load(f)
+
+    def write_local(self, text):
+        with open(self.local_path(), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def ready_for_github(self):
+        self.add_remote()
+        self.consent()
+
+
+class ModeCommandTest(ModeProject):
+
+    def test_show_names_the_mode_its_source_and_each_place(self):
+        out = self.quality("mode")
+        for fragment in ("Quality mode: local (from defaults.json)", "g: local", "plain: local"):
+            self.assertIn(fragment, out)
+        self.write_json("config.local.json", {"quality": {"mode": "mixed"}})
+        out = self.quality("mode")
+        for fragment in ("Quality mode: mixed (from config.local.json)", "g: GitHub", "plain: local"):
+            self.assertIn(fragment, out)
+
+    def test_without_a_run_the_mode_goes_to_config_local(self):
+        self.write_json("config.local.json", {"maxIterations": 3, "quality": {"failFast": True}})
+        for args in ("mode local", "mode local --save"):
+            out = self.quality(args)
+            self.assertIn("config.local.json", out)
+            self.assertEqual({"maxIterations": 3, "quality": {"failFast": True, "mode": "local"}}, self.local())
+        workflow.cmd_init(self.root, "spec.md")
+        self.ready_for_github()
+        self.quality("mode github")
+        self.assertEqual("github", self.local()["quality"]["mode"])
+        self.assertNotIn("qualityMode", self.state())
+
+    def test_during_a_run_the_mode_goes_to_the_state(self):
+        self.ready_for_github()
+        self.start_implement()
+        for status in ("active", "paused", "stalled"):
+            workflow.update_state(self.root, lambda s, status=status: s.update(status=status))
+            out = self.quality("mode mixed")
+            self.assertIn("next Stop", out)
+            self.assertNotIn("not interrupted", out)
+        state = self.state()
+        self.assertEqual("mixed", state["qualityMode"])
+        self.assertEqual("quality mode mixed", state["history"][-1]["result"])
+        self.assertEqual(CONSENT, self.local())
+        self.assertIn("mixed (from state.json)", self.quality("mode"))
+        workflow.cmd_reset(self.root)
+        workflow.cmd_init(self.root, "spec.md")
+        self.assertNotIn("qualityMode", self.state())
+        self.assertIn("local (from defaults.json)", self.quality("mode"))
+
+    def test_the_next_run_after_a_finished_one_does_not_have_the_mode(self):
+        self.start_implement()
+        self.quality("mode local")
+        workflow.update_state(self.root, lambda s: s.update(status="done"))
+        workflow.cmd_init(self.root, "spec.md")
+        self.assertNotIn("qualityMode", self.state())
+
+    def test_save_during_a_run_writes_the_file_and_the_state(self):
+        self.ready_for_github()
+        self.start_implement()
+        self.quality("mode local")
+        out = self.quality("mode --save mixed")
+        self.assertIn("config.local.json", out)
+        self.assertIn("next Stop", out)
+        self.assertEqual("mixed", self.state()["qualityMode"])
+        self.assertEqual({"quality": {"mode": "mixed", "github": {"allowPush": True}}}, self.local())
+
+    def test_a_running_check_is_not_interrupted(self):
+        self.start_implement()
+        workflow.update_state(self.root, lambda s: s.update(gate={"session": "a", "at": workflow.now()}))
+        self.assertIn("not interrupted", self.quality("mode local"))
+        workflow.update_state(self.root, lambda s: s.update(gate={"session": "a", "at": "2000-01-01T00:00:00+00:00"}))
+        self.assertNotIn("not interrupted", self.quality("mode local"))
+
+    def test_an_unusable_config_local_is_not_overwritten(self):
+        self.add_remote()
+        self.start_implement()
+        before = self.state_bytes()
+        for text, fragment in (("{broken", "not valid JSON"), ("[1]", "not a JSON object"),
+                               ('{"quality": "x"}', "not a JSON object")):
+            for args in ("mode local --save", "mode github --save"):
+                with self.subTest(text=text, args=args):
+                    self.write_local(text)
+                    out = self.quality(args)
+                    self.assertIn(fragment, out)
+                    self.assertIn("nothing was changed", out)
+                    with open(self.local_path(), encoding="utf-8") as f:
+                        self.assertEqual(text, f.read())
+                    self.assertEqual(before, self.state_bytes())
+
+    def test_a_mode_that_cannot_run_changes_nothing(self):
+        self.add_remote()
+        self.start_implement()
+        before = self.state_bytes()
+        for args in ("mode mixed", "mode github --save"):
+            out = self.quality(args)
+            self.assertIn("allowPush", out)
+            self.assertIn("Nothing was changed", out)
+        self.assertEqual(before, self.state_bytes())
+        self.assertFalse(os.path.exists(self.local_path()))
+
+    def test_a_mode_change_does_not_count_as_a_configuration_change(self):
+        self.start_implement()
+        self.quality("mode local --save")
+        out = workflow.handle_stop(self.root, {})
+        self.assertNotIn("changed since the run started", out.get("reason", ""))
+        self.assertIn("entering phase 'review'", out["reason"])
+
+    def test_bad_arguments_print_the_usage(self):
+        for args in ("mode remote", "mode --save", "mode local github", "mode local --keep"):
+            with self.subTest(args=args):
+                self.assertIn("Usage: /sl-quality", self.quality(args))
+        self.assertIn("/sl-quality mode [local|github|mixed [--save]]", self.quality("bogus"))
+        self.assertFalse(os.path.exists(self.local_path()))
+
+    def test_the_command_template_names_the_form(self):
+        with open(os.path.join(os.path.dirname(KIT), "commands", "quality.md"), encoding="utf-8") as f:
+            self.assertIn("mode [local|github|mixed [--save]]", f.read())
+
+
+class ModeGuardTest(ModeProject):
+
+    COMMANDS = ("sh .claude/specloop/run.sh quality mode", "sh .claude/specloop/run.sh quality mode github --save",
+                'sh "$CLAUDE_PROJECT_DIR/.claude/specloop/run.sh" quality "mode local"',
+                "sh .claude/specloop/run.sh 'quality' 'mode' local")
+
+    def setUp(self):
+        super().setUp()
+        self.start_implement()
+        workflow.update_state(self.root, lambda s: s.update(owner={"session": "owner-chat"}))
+
+    def pretool(self, command, session="owner-chat", **extra):
+        return workflow.handle_pretool(self.root, dict(extra, tool_name="Bash", tool_input={"command": command},
+                                                       session_id=session))
+
+    def assertDenied(self, out):
+        self.assertEqual("deny", out["hookSpecificOutput"]["permissionDecision"])
+
+    def test_the_owner_may_switch_the_mode(self):
+        for command in self.COMMANDS:
+            self.assertIsNone(self.pretool(command), command)
+
+    def test_another_chat_may_not(self):
+        for command in self.COMMANDS:
+            self.assertDenied(self.pretool(command, session="other"))
+
+    def test_a_subagent_may_not_whatever_the_status(self):
+        for status in ("active", "paused", "stalled", "ready", "done"):
+            workflow.update_state(self.root, lambda s, status=status: s.update(status=status))
+            for command in self.COMMANDS:
+                self.assertDenied(self.pretool(command, agent_id="sub-1"))
+        workflow.cmd_reset(self.root)
+        self.assertDenied(self.pretool(self.COMMANDS[0], agent_id="sub-1"))
+
+    def test_another_chat_may_when_no_run_is_active(self):
+        workflow.cmd_pause(self.root)
+        self.assertIsNone(self.pretool(self.COMMANDS[0], session="other"))
+
+    def test_quoted_accept_and_advance_are_denied(self):
+        for command in ('sh run.sh quality "accept"', "sh run.sh 'quality' 'accept'", 'sh run.sh "quality accept"',
+                        'sh run.sh "advance"'):
+            with self.subTest(command=command):
+                self.assertDenied(self.pretool(command))
+
+    def context(self, session="owner-chat"):
+        out = workflow.handle_context(self.root, "UserPromptSubmit", {"session_id": session, "prompt": "hi"})
+        return out["hookSpecificOutput"]["additionalContext"] if out else ""
+
+    def test_the_owner_learns_the_command_only_with_a_github_gate(self):
+        self.assertIn("run.sh quality mode", self.context())
+        self.assertNotIn("run.sh quality mode", self.context(session="other"))
+        self.set_gates({"plain": {"command": "exit 0"}})
+        self.assertNotIn("run.sh quality mode", self.context())
 
 
 class ConsentFingerprintTest(GateProject):

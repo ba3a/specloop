@@ -331,7 +331,7 @@ The shipped `review.md` and `step-review.md` tell the reviewer to read `run/qual
 - a warning when `quality.timeoutSec` is above the budget in force (see [Time budget](#time-budget)). It names the install command that fixes it: `python install.py <project>` from the specloop clone, with the options recorded by the installer (`--scope`, `--no-gitignore`) when there are any;
 - the programs gates start that cannot be found. specloop judges the first word of each command (leading `VAR=value` words are skipped) with `shutil.which`; shell builtins and keywords are not judged, and a path such as `./gradlew` counts as found when the file exists in the project. The check uses the `PATH` of the command, which may differ from the shell the gate runs in, so treat it as a hint.
 
-`/sl-quality init` is described under [Presets and guided setup](#presets-and-guided-setup), `/sl-quality run` under [Trying gates with run](#trying-gates-with-run), and `/sl-quality accept` under [Accepting changes](#accepting-changes). The command never raises: unbalanced quotes in the arguments, a malformed `quality` block or an unreadable state print a message instead. An unknown form prints the usage. `/sl-status` also prints one line per gate from the last gate run (`quality: <gate> <result> (phase <phase>)`) and one line per gate waived by a person, in single mode and in feature mode.
+`/sl-quality init` is described under [Presets and guided setup](#presets-and-guided-setup), `/sl-quality run` under [Trying gates with run](#trying-gates-with-run), `/sl-quality mode` under [Switching the mode](github-gates.md#switching-the-mode), and `/sl-quality accept` under [Accepting changes](#accepting-changes). The command never raises: unbalanced quotes in the arguments, a malformed `quality` block or an unreadable state print a message instead. An unknown form prints the usage. `/sl-status` also prints one line per gate from the last gate run (`quality: <gate> <result> (phase <phase>)`) and one line per gate waived by a person, in single mode and in feature mode.
 
 ### Trying gates with run
 
@@ -343,7 +343,7 @@ The shipped `review.md` and `step-review.md` tell the reviewer to read `run/qual
 - **Output.** One line per gate: `<gate>: <result>, <duration>s, metric <value>, log <path>`, with the reason after a `broken` or `skipped` result and the metric only when the gate has one. The end of the output of each gate that failed, warned or broke follows, within `maxOutputChars`.
 - **Unknown names.** A name that is not a gate prints the valid names and runs nothing.
 
-Gates can take minutes, longer than the time limit of the `!` line that starts a slash command, so the shipped template tells Claude to run `sh .claude/specloop/run.sh quality run [gate...]` through the Bash tool, in the foreground, with a timeout long enough for the gates. PreToolUse allows that call; only `quality accept` and `advance` are denied (see [Guard rails](guard-rails.md)).
+Gates can take minutes, longer than the time limit of the `!` line that starts a slash command, so the shipped template tells Claude to run `sh .claude/specloop/run.sh quality run [gate...]` through the Bash tool, in the foreground, with a timeout long enough for the gates. PreToolUse allows that call. Only a person may run `quality accept` and `advance` (see [Guard rails](guard-rails.md)).
 
 ## Example: specloop's own gates
 

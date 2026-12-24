@@ -66,11 +66,22 @@ Each person who agrees to push sets this in `config.local.json`:
 
 The mode comes from the first of these that sets it: the choice stored for the current run (`qualityMode` in `state.json`, while the run is active, paused or stalled), `config.local.json`, `config.json`, `defaults.json`.
 
+## Switching the mode
+
+`/sl-quality mode` shows the effective mode, the file it comes from, and where each gate runs. `/sl-quality mode local|github|mixed` changes it:
+
+- During a run (status `active`, `paused` or `stalled`) the choice is stored as `qualityMode` in `state.json`, with a history entry. It applies from the next Stop and ends with the run. A check that is already running is not interrupted.
+- Without a run, or with `--save`, it is written to `quality.mode` in `config.local.json`, and the other keys are kept. During a run, `--save` sets both. A file that is not a valid JSON object is not overwritten, and nothing changes.
+
+A mode that sends a gate to GitHub needs everything in [Consent](#consent). Otherwise the command lists what is missing and changes nothing.
+
+You can also ask Claude in words: in the chat that owns the run, Claude runs `sh .claude/specloop/run.sh quality mode ...`. See [who may run it](guard-rails.md#switching-the-quality-mode).
+
 ## Consent
 
 A snapshot contains unfinished work and unmerged commits, and is public in a public repository. So consent is personal: `quality.github.allowPush` counts only in `config.local.json`. `true` in `config.json` gives no consent.
 
-When the mode sends a gate to GitHub, `/sl-go` refuses to start and `/sl-quality` lists an error, one for each of these problems:
+When the mode sends a gate to GitHub, `/sl-go` refuses to start, `/sl-quality mode` refuses the change and `/sl-quality` lists an error, one for each of these problems:
 
 - `allowPush` is not `true` in `config.local.json`;
 - the `gh` program is not on `PATH`;
@@ -100,3 +111,5 @@ A change to these keys during a run counts as a change to the [quality block](qu
 
 - [Quality gates](quality-gates.md): the gates, their other keys and their results.
 - [Configuration](configuration.md): the configuration files and their layering.
+- [Commands](commands.md#sl-quality): the forms of `/sl-quality`.
+- [Guard rails](guard-rails.md#switching-the-quality-mode): who may switch the mode.

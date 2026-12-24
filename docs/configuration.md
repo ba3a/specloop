@@ -61,7 +61,7 @@ It is merged last, so it wins key by key over `config.json`. A missing file is t
 
 - It is git-ignored: the managed `.gitignore` block covers everything in `.claude/specloop/` except `config.json` and `overrides/`.
 - The installer never creates, changes or removes it. `--force` recreates `config.json` only, and `--uninstall --keep-config` keeps it together with `config.json` and `overrides/`.
-- specloop itself writes to it only for `/sl-update never`, which sets `update.mode` to `"off"` and keeps your other keys.
+- specloop itself writes to it only for `/sl-update never`, which sets `update.mode` to `"off"`, and for [`/sl-quality mode`](github-gates.md#switching-the-mode), which sets `quality.mode`. Both keep your other keys.
 
 ## Environment variables
 

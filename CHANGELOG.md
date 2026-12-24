@@ -8,6 +8,11 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 
 - Configuration keys for gates that run on GitHub Actions: `quality.mode`, `quality.github`, and the gate keys `runOn` and `github`. `/sl-go` and the Stop hook validate them. Nothing runs on GitHub yet. See [GitHub gates](docs/github-gates.md).
 - When the quality mode sends a gate to GitHub, `/sl-go` requires personal consent (`quality.github.allowPush` in `config.local.json`), `gh`, a git work tree and the configured remote. See [Consent](docs/github-gates.md#consent).
+- `/sl-quality mode` shows where the gates run and switches the mode, for the run or in `config.local.json`. Claude may run it in the chat that owns the run, not in a subagent. See [Switching the mode](docs/github-gates.md#switching-the-mode).
+
+### Fixed
+
+- PreToolUse now also denies the commands that only a person may run when their arguments are quoted.
 
 ## [0.5.0] - 2026-12-22
 

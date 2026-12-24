@@ -27,7 +27,7 @@ kit/agents/*.md                       subagent definitions copied verbatim to .c
 kit/commands/*.md                     slash command templates; {{prefix}} is substituted on install
                                       (spec, feature, go, pause, advance, status, reset, update, quality)
                                       kit/commands/update.md is /sl-update (check, skip, never)
-                                      kit/commands/quality.md is /sl-quality (init, run, accept)
+                                      kit/commands/quality.md is /sl-quality (init, run, mode, accept)
 tools/check_rules.py                  enforces the machine-checkable rules below on tracked files; development only, not installed
 requirements-dev.txt                  pinned ruff and mypy; development only, never imported by kit/ or install.py
 ruff.toml, mypy.ini                   configuration of the ruff and mypy gates
@@ -43,7 +43,7 @@ assets/brand/                         logo, favicons and social preview image; S
                                       build_svg.py, PNGs by export_png.py (see its README.md); not installed
 ```
 
-Installed layout in a target: `.claude/specloop/{engine.py,run.sh,defaults.json,phases/,presets/,VERSION,manifest.json}` belong to the kit, and so do the `.claude/agents/specloop-*.md` files listed in manifest `agents`; other files in `.claude/agents/` belong to the project. `manifest.json` also records `source`: the clone that ran `install.py` (its path, version, remote, branch and `installArgs`, or `checkable: false` with a reason), which the update checker uses. `config.json` and `overrides/` belong to the project. `config.local.json` belongs to the person: a personal layer merged over `config.json`, git-ignored, and never created, changed or removed by the installer (the engine writes it only for `/sl-update never`). `state.json` (which also holds the quality-gate keys `qualityBaseline`, `qualityFingerprints`, `qualityResults`, `qualityWaived`, `qualityAccepted` and `qualityAcceptedLog`), `state.lock`, `update.json`, `update.lock` and `run/` (including `run/attempts/`, `run/quality.md`, `run/quality/` and `run/quality-manual/`) are runtime state; `update.json` is the update checker's semaphore file.
+Installed layout in a target: `.claude/specloop/{engine.py,run.sh,defaults.json,phases/,presets/,VERSION,manifest.json}` belong to the kit, and so do the `.claude/agents/specloop-*.md` files listed in manifest `agents`; other files in `.claude/agents/` belong to the project. `manifest.json` also records `source`: the clone that ran `install.py` (its path, version, remote, branch and `installArgs`, or `checkable: false` with a reason), which the update checker uses. `config.json` and `overrides/` belong to the project. `config.local.json` belongs to the person: a personal layer merged over `config.json`, git-ignored, and never created, changed or removed by the installer (the engine writes it only for `/sl-update never` and `/sl-quality mode`). `state.json` (which also holds the quality-gate keys `qualityBaseline`, `qualityFingerprints`, `qualityResults`, `qualityWaived`, `qualityAccepted` and `qualityAcceptedLog`), `state.lock`, `update.json`, `update.lock` and `run/` (including `run/attempts/`, `run/quality.md`, `run/quality/` and `run/quality-manual/`) are runtime state; `update.json` is the update checker's semaphore file.
 
 ## Commands
 
