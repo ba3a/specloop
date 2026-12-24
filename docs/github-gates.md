@@ -106,6 +106,20 @@ The push runs your `pre-push` hook, because Git LFS needs it. git never prompts 
 
 The repository for `gh` comes from the push URL of the remote. It must be an `https`, `ssh` or `user@host:owner/repo` URL.
 
+## Runs
+
+The gates of one Stop share at most one push, and gates with the same workflow share one run.
+
+A gate uses an existing run of the snapshot while its own jobs are in progress or have passed, whatever the conclusion of the run. Only when a gate has no such run is the snapshot pushed. When the runs cannot be listed for `startTimeoutSec`, nothing is pushed for those gates. A missing `gh` gives no result at once. GitHub does not know a workflow that is not on the default branch before its first run, so such a workflow counts as one without runs.
+
+The status of each run is read every `pollSec` seconds. A failed call is retried at the next poll. The waiting ends at these limits:
+
+- `startTimeoutSec` after the push, when GitHub lists no run. The workflow may then have no `push` trigger for `<branchPrefix>**`.
+- The gate's `timeoutSec`, when it is set, counted from the push, or from the start of the Stop for an existing run.
+- The time budget of the Stop, `quality.timeoutSec`.
+
+A run is cancelled as soon as no gate waits for it. At the end, the open runs are cancelled and the temporary branch is deleted. 60 seconds of the budget, at most a quarter of a small one, are kept for this.
+
 ## Validation
 
 `/sl-go` and the Stop hook check these settings with the rest of the [quality block](quality-gates.md#validation). They refuse:

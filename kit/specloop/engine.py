@@ -33,6 +33,7 @@ Set SPECLOOP_DISABLED=1 to turn every hook into a no-op.
 import collections
 import contextlib
 import fnmatch
+import functools
 import glob
 import hashlib
 import io
@@ -2330,6 +2331,10 @@ def _clock():
     return time.monotonic()
 
 
+def _sleep(seconds):
+    time.sleep(max(0, seconds))  # a limit can pass between its check and here
+
+
 def _seconds_text(value):
     return ("%.1f" % value).rstrip("0").rstrip(".") if isinstance(value, float) else str(value)
 
@@ -3901,12 +3906,13 @@ def delete_snapshot(root, config, target, commit, timeout):
 
 def push_snapshot(root, config, target, commit, timeout):
     """Point the temporary branch of `target`, from snapshot_target, to `commit`, so that a run starts. The
-    project's pre-push hook runs. Raises NoResult."""
+    project's pre-push hook runs. `timeout` is for all of it. Raises NoResult."""
+    end = _clock() + timeout
     if target.sha == commit:  # a push of the same commit would start nothing
         note = delete_snapshot(root, config, target, commit, timeout)
         if note:
             raise NoResult(note)
-    _checked_git(root, config, timeout, "push", "--force", "--no-follow-tags", "--no-recurse-submodules",
+    _checked_git(root, config, end - _clock(), "push", "--force", "--no-follow-tags", "--no-recurse-submodules",
                  target.remote, "%s:%s" % (commit, target.ref))
 
 
@@ -4105,6 +4111,301 @@ def choose_run(candidates, patterns):
         if not bad and decide_gate(run, jobs, patterns).outcome in ("undecided", "pass"):
             return run
     return None
+
+
+# --- The GitHub gates of one Stop -------------------------------------------------
+
+GITHUB_RESERVE_SEC = 60  # Kept free of a Stop's budget for close().
+GITHUB_CALL_SEC = 60  # The limit of one gh or git call while there is more time than that.
+GITHUB_LISTING_SEC = 30  # How long after a push close() still waits for the run, to cancel it.
+
+
+class _SessionRun:
+    """A run that gates wait for. `run` is None until GitHub lists the pushed run, which has an id that is not in
+    `known`. `seen` is the last (run, jobs) pair that was read together."""
+
+    def __init__(self, workflow, known=(), run=None, jobs=None):
+        self.workflow, self.known, self.run = workflow, set(known), run
+        self.seen: Any = None if run is None else (run, jobs)
+        self.error = None
+        self.lookups = 0  # how often wait() looked for the pushed run
+        self.cancelled = False
+
+    def open(self):
+        return self.run is not None and not self.cancelled and self.run.get("status") != "completed"
+
+
+class _SessionGate:
+
+    def __init__(self, name, gate, default_workflow):
+        self.name = name
+        self.workflow = gate["github"].get("workflow") or default_workflow
+        self.patterns = gate["github"].get("jobs")
+        self.timeout = gate.get("timeoutSec")
+        self.run = None  # its _SessionRun
+        self.since = None  # where its timeoutSec counts from
+        self.decision = None  # set without a run when start() already knows that there is no result
+
+
+def _no_result(reason):
+    return Decision("none", [], [], reason)
+
+
+class GithubSession:
+    """All gates of one Stop that run on GitHub: one snapshot, at most one push, one run per workflow that they
+    share. Call start(), then wait(), and close() in a finally. No lock is held."""
+
+    def __init__(self, root, config, state):
+        self.root, self.config, self.state = root, config, state
+        self.settings = dict(GITHUB_DEFAULTS, **quality_block(config).get("github", {}))
+        self.gates, self.runs = [], []
+        self.repository = self.target = self.commit = None
+        self.left_out = []  # preexisting untracked files that the snapshot does not have
+        self.reserve = 0
+        self.deadline = self.end = None  # for start() and wait(), and for all of the session
+        self.pushed_at: Any = None
+        self.ours = False  # the temporary branch holds our commit, so close() deletes it
+
+    def _left(self):
+        return self.deadline - _clock()
+
+    def _timeout(self):
+        return min(GITHUB_CALL_SEC, self._left())
+
+    def start(self, gates, deadline):
+        """Find a run for each of `gates`, (name, definition) pairs, or push the snapshot so that one starts.
+        `deadline` is the _clock() time at which this Stop's budget ends. It does not wait for a pushed run. A gate
+        that can get no result is reported by wait(). Raises RefusedPrefix."""
+        now = _clock()
+        self.end = deadline
+        self.reserve = min(GITHUB_RESERVE_SEC, max(deadline - now, 0) / 4)
+        self.deadline = deadline - self.reserve
+        self.gates = [_SessionGate(name, gate, self.settings.get("workflow")) for name, gate in gates]
+        try:
+            if not shutil.which(GH[0]):
+                raise NoResult("the GitHub CLI is missing: %s is not on PATH" % GH[0])
+            self.commit, self.left_out = snapshot_commit(self.root, self.config, self.state)
+            self.target = snapshot_target(self.root, self.config, self.state, self._timeout())
+            self.ours = self.target.sha == self.commit
+            self.repository = github_repository(self.root, self.config, self.target.remote, self._timeout())
+        except NoResult as e:
+            for gate in self.gates:
+                gate.decision = _no_result(e.reason)
+            return
+        missing = self._look_up(now)
+        if missing:
+            self._push(missing)
+
+    def _look_up(self, started):
+        """Give each gate an existing run of the commit that it can use, retrying at the poll interval for
+        startTimeoutSec. Return {workflow: (its gates without a run, the ids of the runs it has now)}."""
+        pending: Any = collections.OrderedDict()
+        for gate in self.gates:
+            pending.setdefault(gate.workflow, []).append(gate)
+        errors: Any = {}
+        missing: Any = collections.OrderedDict()
+        held: Any = {}
+        limit = min(started + self.settings["startTimeoutSec"], self.deadline)
+        while True:
+            for workflow, gates in list(pending.items()):
+                if self._left() <= 0:
+                    break
+                found, known, errors[workflow] = self._candidates(workflow, gates)
+                if errors[workflow]:
+                    continue
+                del pending[workflow]
+                for gate in gates:
+                    if gate.name not in found:
+                        missing.setdefault(workflow, ([], known))[0].append(gate)
+                        continue
+                    run, jobs = found[gate.name]
+                    if run["id"] not in held:
+                        held[run["id"]] = _SessionRun(workflow, run=run, jobs=jobs)
+                        self.runs.append(held[run["id"]])
+                    gate.run, gate.since = held[run["id"]], started
+            if not pending or _clock() >= limit:
+                break
+            _sleep(min(self.settings["pollSec"], limit - _clock()))
+        for workflow, gates in pending.items():
+            reason = "the runs of %s cannot be listed: %s" % (
+                workflow, errors.get(workflow) or "the time budget for all gates (quality.timeoutSec) is used up")
+            for gate in gates:
+                gate.decision = _no_result(reason)
+        return missing
+
+    def _candidates(self, workflow, gates):
+        """One lookup: ({gate name: (run, jobs) it can use}, the ids of all runs, None) or an error as third."""
+        runs, error = gh_runs(self.root, self.repository, workflow, self.commit, self._timeout())
+        if runs is None:
+            # GitHub does not know a workflow that is not on the default branch until it has run once
+            if "(HTTP 404)" not in error:
+                return {}, [], error
+            runs = []
+        found: Any = {}
+        for run in runs:
+            if len(found) == len(gates) or self._left() <= 0:
+                break
+            jobs, error = gh_jobs(self.root, self.repository, run["id"], self._timeout())
+            if jobs is None:
+                return {}, [], error
+            for gate in gates:
+                if gate.name not in found and choose_run([(run, jobs)], gate.patterns):
+                    found[gate.name] = (run, jobs)
+        return found, [run["id"] for run in runs], None
+
+    def _push(self, missing):
+        """Push once, for the gates of `missing` as _look_up returns it."""
+        try:
+            if self._left() <= 0:
+                raise NoResult("the time budget for all gates (quality.timeoutSec) is used up before the push")
+            push_snapshot(self.root, self.config, self.target, self.commit, self._left())
+        except NoResult as e:
+            for gates, _ in missing.values():
+                for gate in gates:
+                    gate.decision = _no_result(e.reason)
+            return
+        self.ours = True
+        self.pushed_at = _clock()
+        for workflow, (gates, known) in missing.items():
+            tracked = _SessionRun(workflow, known)
+            self.runs.append(tracked)
+            for gate in gates:
+                gate.run, gate.since = tracked, self.pushed_at
+
+    def wait(self, report):
+        """Poll until every gate is decided. `report(name, decision, url)` is called for each gate as soon as it is,
+        with the Decision and the address of its run or None. A true return value ends the waiting."""
+        undecided = list(self.gates)
+        while undecided:
+            for tracked in self.runs:
+                if any(gate.run is tracked and gate.decision is None for gate in undecided):
+                    self._poll(tracked)
+            for gate in list(undecided):
+                decision = gate.decision or self._decide(gate)
+                if decision is None:
+                    continue
+                gate.decision = decision
+                undecided.remove(gate)
+                url = gate.run.run.get("html_url") if gate.run and gate.run.run else None
+                if report(gate.name, decision, url):
+                    return
+                self._cancel_unneeded(undecided)
+            if undecided:
+                limits = [limit for gate in undecided for limit, _ in self._limits(gate)]
+                _sleep(min([self.settings["pollSec"]] + [limit - _clock() for limit in limits]))
+
+    def _new_run(self, tracked, timeout):
+        """The pushed run of `tracked` when GitHub lists it now, else None."""
+        runs, tracked.error = gh_runs(self.root, self.repository, tracked.workflow, self.commit, timeout)
+        return next((run for run in runs or [] if run["id"] not in tracked.known), None)
+
+    def _poll(self, tracked):
+        """One status and one job list. A failed call leaves its error for the next poll to clear."""
+        if self._left() <= 0:
+            return
+        if tracked.run is None:
+            tracked.lookups += 1
+            tracked.run = run = self._new_run(tracked, self._timeout())
+        else:
+            run, tracked.error = gh_run(self.root, self.repository, tracked.run["id"], self._timeout())
+        if run is None or self._left() <= 0:
+            return
+        tracked.run = run
+        jobs, tracked.error = gh_jobs(self.root, self.repository, run["id"], self._timeout())
+        if jobs is not None:
+            tracked.seen = (run, jobs)
+
+    def _limits(self, gate):
+        """(_clock() time, reason) of each limit that ends the waiting for a gate."""
+        limits = [(self.deadline, "the time budget for all gates (quality.timeoutSec) is used up")]
+        if gate.timeout is not None:
+            limits.append((gate.since + gate.timeout, "the gate's timeoutSec (%s s) passed since the push"
+                           % _seconds_text(gate.timeout)))
+        # local gates can use up startTimeoutSec before the first poll, so one retry is always left
+        if gate.run.run is None and gate.run.lookups > 1:
+            seconds = self.settings["startTimeoutSec"]
+            limits.append((self.pushed_at + seconds, "GitHub listed no run of %s within %s s; the workflow may have "
+                           "no `push` trigger for `%s**`" % (gate.workflow, seconds, self.settings["branchPrefix"])))
+        return limits
+
+    def _decide(self, gate):
+        """The Decision of a gate that has a run, or None while it waits."""
+        if gate.run.seen:
+            run, jobs = gate.run.seen
+            decision = decide_gate(run, jobs, gate.patterns)
+            if decision.outcome != "undecided":
+                return decision
+        limit, reason = min(self._limits(gate))
+        if _clock() < limit:
+            return None
+        if gate.run.error:
+            reason += "; last error: " + gate.run.error
+        return _no_result(reason)
+
+    def _cancel(self, tracked, timeout):
+        """Cancel a run. Return None, or a note when that failed."""
+        error = gh_cancel(self.root, self.repository, tracked.run["id"], timeout)
+        tracked.cancelled = error is None
+        return error and "the run %d was not cancelled: %s" % (tracked.run["id"], error)
+
+    def _cancel_unneeded(self, undecided):
+        """Cancel the runs that no undecided gate needs. close() retries, and reports, what fails here."""
+        for tracked in self.runs:
+            if tracked.open() and self._left() > 0 and all(gate.run is not tracked for gate in undecided):
+                self._cancel(tracked, self._timeout())
+
+    def close(self):
+        """Cancel every open run and delete the temporary branch, in at most GITHUB_RESERVE_SEC. Never raises.
+        Return the notes for the log."""
+        if self.end is None:
+            return []
+        now = _clock()
+        stop = now + min(GITHUB_RESERVE_SEC, max(self.end - now, self.reserve))
+        notes = []
+
+        def attempt(action, timeout):
+            try:
+                if timeout <= 0:
+                    raise NoResult("no time is left")
+                return action(timeout)
+            except Exception as e:  # the cleanup must reach every run and the branch
+                return "the cleanup on GitHub failed: %s" % e
+
+        # A run that was pushed but not listed yet goes on unless it is found now.
+        unlisted = [tracked for tracked in self.runs if tracked.run is None]
+        if unlisted:
+            until = min(self.pushed_at + GITHUB_LISTING_SEC, now + (stop - now) / 2)
+
+            def find(timeout):
+                retried = False
+                while True:
+                    for tracked in unlisted:
+                        if tracked.run is None and stop > _clock():
+                            # a share, so that a call that hangs leaves time for the cancels and the deletion
+                            calls = 1 + sum(t.run is None or t.open() for t in self.runs) + bool(self.ours)
+                            tracked.run = self._new_run(tracked, (stop - _clock()) / calls)
+                    missing = [tracked.workflow for tracked in unlisted if tracked.run is None]
+                    if not missing:
+                        return None
+                    left = until - _clock()
+                    if left <= 0:
+                        # local gates can use up the listing time, so a failed lookup is still retried once
+                        if retried or not any(t.run is None and t.error for t in unlisted):
+                            return "GitHub listed no run of %s, so none was cancelled" % ", ".join(missing)
+                        retried, left = True, (stop - _clock()) / 2
+                    _sleep(min(self.settings["pollSec"], left))
+
+            notes.append(attempt(find, stop - _clock()))
+        opened = [tracked for tracked in self.runs if tracked.open()]
+        for index, tracked in enumerate(opened):
+            # an equal share for each call that is left, so that one that hangs leaves time for the rest
+            share = (stop - _clock()) / (len(opened) - index + bool(self.ours))
+            notes.append(attempt(functools.partial(self._cancel, tracked), share))
+        if self.ours:
+            notes.append(attempt(lambda timeout: delete_snapshot(
+                self.root, self.config, self.target, self.commit, timeout), stop - _clock()))
+            self.ours = False
+        return [note for note in notes if note]
 
 
 def commit_step(root, config, state):

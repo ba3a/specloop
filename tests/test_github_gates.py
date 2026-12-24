@@ -1067,5 +1067,379 @@ class ChooseRunTest(unittest.TestCase):
         self.assertIsNone(self.choose(None))
 
 
+class FakeClock:
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += max(seconds, 0)
+
+
+class SleepTest(unittest.TestCase):
+
+    def test_a_limit_that_passed_is_no_error(self):
+        workflow._sleep(-1)
+
+
+class SessionProject(BranchProject):
+    """A session against the fake gh and the bare remote, with a clock that only sleeping moves."""
+
+    BRANCH = BranchProject.PREFIX + "main"
+    RUNS = "GET actions/workflows/ci.yml/runs*"
+
+    def setUp(self):
+        super().setUp()
+        self.fake = FakeGh(tempfile.mkdtemp(dir=self.outside))
+        self.set_gates({}, github={"pollSec": 100})  # few polls: each one starts the fake gh
+        self.clock = FakeClock()
+        for name, value in (("GH", self.fake.command), ("_clock", self.clock), ("_sleep", self.clock.sleep)):
+            patcher = mock.patch.object(workflow, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.results = {}
+
+    def gates(self, **patterns):
+        """Gates of the workflow ci.yml, one per keyword, with these job patterns."""
+        return [(name, {"command": "x", "github": dict({"workflow": "ci.yml"}, **({"jobs": [p]} if p else {}))})
+                for name, p in patterns.items()]
+
+    def runs(self, *answers, **keys):
+        """The answers to the run list: each is a list of runs."""
+        self.fake.answer(self.RUNS, *({"json": {"workflow_runs": list(a)}} for a in answers), **keys)
+
+    def github_run(self, run_id, jobs, conclusion=None):
+        record = run(conclusion, id=run_id, html_url="https://github.com/octo/app/actions/runs/%d" % run_id)
+        self.fake.answer("GET actions/runs/%d" % run_id, {"json": record})
+        self.jobs(run_id, jobs)
+        self.fake.answer("POST actions/runs/%d/cancel" % run_id, {"json": {}})
+        return record
+
+    def jobs(self, run_id, *answers):
+        self.fake.answer("GET actions/runs/%d/jobs*" % run_id,
+                         *({"json": {"total_count": len(a), "jobs": [dict(j, id=n) for n, j in enumerate(a)]}}
+                           for a in answers))
+
+    def report(self, name, decision, url):
+        self.results[name] = (decision, url)
+
+    def session(self, gates, budget=3600, report=None):
+        session = workflow.GithubSession(self.root, self.config(), {})
+        try:
+            session.start(gates, self.clock.now + budget)
+            session.wait(report or self.report)
+        finally:
+            self.notes = session.close()
+        return session
+
+    def outcomes(self):
+        return {name: decision.outcome for name, (decision, _) in self.results.items()}
+
+    def reason(self, name="g"):
+        return self.results[name][0].reason
+
+    def paths(self, method="GET"):
+        found = []
+        for args in self.fake.calls():
+            if (args[args.index("-X") + 1] if "-X" in args else "GET") == method:
+                found.append(args[-1].split("/", 3)[-1])
+        return found
+
+    def cancelled(self):
+        return [int(path.split("/")[2]) for path in self.paths("POST")]
+
+
+class SessionTest(SessionProject):
+
+    def test_two_gates_share_one_push_and_one_run(self):
+        reads = self.record_pushes()
+        record = self.github_run(5, [job("linux", None), job("windows", None)])
+        self.jobs(5, [job("linux", None), job("windows", None)], [job("linux"), job("windows", "failure")])
+        self.runs([], [record])
+        self.session(self.gates(linux="linux", windows="windows"))
+        self.assertEqual({"linux": "pass", "windows": "fail"}, self.outcomes())
+        self.assertEqual(record["html_url"], self.results["linux"][1])
+        self.assertEqual(["windows"], [j["name"] for j in self.results["windows"][0].failed])
+        self.assertEqual([(self.commit, self.BRANCH), ("0" * 40, self.BRANCH)], reads())
+        self.assertEqual(2, len([p for p in self.paths() if p.startswith("actions/runs/5/jobs")]))
+        self.assertEqual([], self.notes)
+
+    def test_start_does_not_wait_for_the_pushed_run(self):
+        self.runs([])
+        session = workflow.GithubSession(self.root, self.config(), {})
+        session.start(self.gates(g=None), self.clock.now + 3600)
+        self.assertEqual(1000.0, self.clock.now)
+        self.assertEqual(1, len(self.fake.calls()))
+        self.assertEqual(self.commit, self.refs()[self.BRANCH])
+        self.assertEqual(60, session.reserve)
+
+    def test_a_small_budget_reserves_a_quarter(self):
+        self.runs([])
+        session = workflow.GithubSession(self.root, self.config(), {})
+        session.start(self.gates(g=None), self.clock.now + 100)
+        self.assertEqual(25, session.reserve)
+        session.wait(self.report)
+        self.assertEqual(1075.0, self.clock.now)
+        self.assertIn("quality.timeoutSec", self.reason())
+
+    def test_a_run_in_progress_is_reused_without_a_push(self):
+        self.run_git("push", "-q", "origin", self.commit + ":" + self.BRANCH)
+        reads = self.record_pushes()
+        record = self.github_run(5, [job("a", None)])
+        self.jobs(5, [job("a", None)], [job("a")])
+        self.runs([record])
+        self.session(self.gates(g=None, h="a"))
+        self.assertEqual("pass", self.outcomes()["h"])
+        self.assertEqual([("0" * 40, self.BRANCH)], reads())  # only the deletion
+        self.assertNotIn(self.BRANCH, self.refs())
+
+    def test_a_partly_cancelled_run_needs_one_push(self):
+        reads = self.record_pushes()
+        old = self.github_run(5, [job("linux"), job("windows", "cancelled")], conclusion="cancelled")
+        new = self.github_run(6, [job("windows")], conclusion="success")
+        self.runs([old], [old], [new, old])
+        self.session(self.gates(linux="linux", windows="windows"))
+        self.assertEqual({"linux": "pass", "windows": "pass"}, self.outcomes())
+        self.assertEqual((old["html_url"], new["html_url"]),
+                         (self.results["linux"][1], self.results["windows"][1]))
+        self.assertEqual(1, [local for local, _ in reads()].count(self.commit))
+        self.assertEqual([], self.cancelled())
+
+    def test_a_gh_that_fails_once(self):
+        record = self.github_run(5, [job("a")], conclusion="success")
+        self.runs([], [record], fail=1)
+        self.fake.answer("GET actions/runs/5/jobs*", {"json": {"total_count": 1, "jobs": [dict(job("a"), id=1)]}},
+                         fail=1)
+        self.session(self.gates(g=None))
+        self.assertEqual({"g": "pass"}, self.outcomes())
+
+    def test_a_gh_that_never_works_pushes_nothing(self):
+        reads = self.record_pushes()
+        self.fake.answer("*", {"code": 1, "stderr": "gh: Server Error (HTTP 502)"})
+        self.session(self.gates(g=None))
+        self.assertEqual({"g": "none"}, self.outcomes())
+        self.assertIn("HTTP 502", self.reason())
+        self.assertEqual(1300.0, self.clock.now)
+        self.assertEqual([], reads())
+
+    def test_a_missing_gh_is_no_result_at_once(self):
+        reads = self.record_pushes()
+        with mock.patch.object(workflow, "GH", NO_GH):
+            self.session(self.gates(g=None))
+        self.assertIn(NO_GH[0], self.reason())
+        self.assertEqual((1000.0, []), (self.clock.now, reads()))
+
+    def test_a_workflow_that_github_does_not_know_yet_is_pushed(self):
+        record = self.github_run(5, [job("a")], conclusion="success")
+        self.fake.answer(self.RUNS, {"code": 1, "stderr": "gh: Not Found (HTTP 404)"},
+                         {"json": {"workflow_runs": [record]}})
+        self.session(self.gates(g=None))
+        self.assertEqual({"g": "pass"}, self.outcomes())
+
+    def test_a_run_that_never_appears(self):
+        self.runs([])
+        self.session(self.gates(g=None))
+        self.assertIn("`push` trigger for `specloop-ci/**`", self.reason())
+        self.assertIsNone(self.results["g"][1])
+        self.assertEqual(1300.0, self.clock.now)
+        self.assertNotIn(self.BRANCH, self.refs())
+
+    def test_an_unusable_remote_is_no_result(self):
+        self.run_git("remote", "set-url", "origin", self.bare)
+        self.session(self.gates(g=None))
+        self.assertIn("host/owner/repo", self.reason())
+
+    def test_a_refused_prefix_is_raised(self):
+        self.set_gates({}, github={"branchPrefix": ""})
+        with self.assertRaises(workflow.RefusedPrefix):
+            self.session(self.gates(g=None))
+        self.assertEqual(([], []), (self.notes, self.fake.calls()))
+
+    def test_a_refused_push_is_no_result(self):
+        self.write(".git/hooks/pre-push", "#!/bin/sh\necho no-push-today >&2\nexit 1\n")
+        os.chmod(os.path.join(self.root, ".git", "hooks", "pre-push"), 0o755)
+        self.runs([])
+        self.session(self.gates(g=None))
+        self.assertIn("no-push-today", self.reason())
+        self.assertEqual([], self.notes)
+
+
+class SessionCancelTest(SessionProject):
+
+    def test_a_run_that_no_gate_needs_is_cancelled_while_others_wait(self):
+        first = self.github_run(5, [job("a"), job("slow", None)])
+        other = self.github_run(8, [job("b", None)])
+        self.jobs(8, [job("b", None)], [job("b")])
+        self.runs([first])
+        self.fake.answer("GET actions/workflows/o.yml/runs*", {"json": {"workflow_runs": [other]}})
+        gates = self.gates(g="a") + [("h", {"command": "x", "github": {"workflow": "o.yml", "jobs": ["b"]}})]
+        seen = []
+        self.session(gates, report=lambda name, *_: seen.append((name, self.cancelled())))
+        self.assertEqual([("g", []), ("h", [5])], seen)
+        self.assertEqual([5, 8], self.cancelled())
+
+    def test_a_run_is_kept_while_a_gate_needs_it(self):
+        record = self.github_run(5, [job("a"), job("b", None)])
+        self.jobs(5, [job("a"), job("b", None)], [job("a"), job("b", None)], [job("a"), job("b")])
+        self.runs([record])
+        seen = []
+        self.session(self.gates(g="a", h="b"), report=lambda name, *_: seen.append((name, self.cancelled())))
+        self.assertEqual([("g", []), ("h", [])], seen)
+
+    def test_a_report_that_returns_true_ends_the_waiting(self):
+        record = self.github_run(5, [job("a", "failure"), job("b", None)])
+        self.runs([], [record])
+        seen = []
+        self.session(self.gates(g="a", h="b"), report=lambda name, *_: seen.append(name) or True)
+        self.assertEqual((["g"], [5]), (seen, self.cancelled()))
+
+    def test_the_timeout_of_a_gate_counts_from_the_push(self):
+        record = self.github_run(5, [job("a", None)])
+        self.runs([], [record])
+        gates = self.gates(g=None)
+        gates[0][1]["timeoutSec"] = 40
+        session = workflow.GithubSession(self.root, self.config(), {})
+        session.start(gates, self.clock.now + 3600)
+        self.clock.sleep(30)  # local gates
+        session.wait(self.report)
+        self.assertEqual(1040.0, self.clock.now)
+        self.assertIn("timeoutSec (40 s)", self.reason())
+        self.assertEqual([5], self.cancelled())
+        self.assertEqual([], session.close())
+
+    def test_the_deadline_keeps_the_last_error(self):
+        record = self.github_run(5, [job("a", None)])
+        self.runs([], [record])
+        self.fake.answer("GET actions/runs/5", {"code": 1, "stderr": "gh: Server Error (HTTP 503)"})
+        self.session(self.gates(g=None), budget=1000)
+        self.assertEqual(1940.0, self.clock.now)
+        self.assertIn("quality.timeoutSec", self.reason())
+        self.assertIn("HTTP 503", self.reason())
+        self.assertEqual(record["html_url"], self.results["g"][1])
+        self.assertEqual([5], self.cancelled())
+
+    def test_a_failed_first_poll_after_long_local_gates_is_retried(self):
+        self.set_gates({}, github={"pollSec": 15})
+        record = self.github_run(5, [job("a")], conclusion="success")
+        self.runs([])
+        session = workflow.GithubSession(self.root, self.config(), {})
+        session.start(self.gates(g=None), self.clock.now + 3600)
+        self.clock.sleep(400)  # local gates take longer than startTimeoutSec
+        calls = []
+
+        def gh_runs(root, repository, name, sha, timeout):
+            calls.append(timeout)
+            if len(calls) > 1:
+                return [record], None
+            self.clock.sleep(timeout)  # longer than pollSec
+            return None, "timed out"
+
+        with mock.patch.object(workflow, "gh_runs", gh_runs):
+            session.wait(self.report)
+        self.assertEqual({"g": "pass"}, self.outcomes())
+        self.assertEqual([], session.close())
+
+    def test_close_retries_a_failed_lookup_after_long_local_gates(self):
+        record = self.github_run(5, [job("a", None)])
+        self.runs([])
+        session = workflow.GithubSession(self.root, self.config(), {})
+        session.start(self.gates(g=None), self.clock.now + 3600)
+        self.clock.sleep(400)
+        self.fake.answer(self.RUNS, {"json": {"workflow_runs": [record]}}, fail=1)
+        self.assertEqual([], session.close())
+        self.assertEqual([5], self.cancelled())
+
+    def test_close_waits_shortly_for_a_run_that_is_not_listed_yet(self):
+        record = self.github_run(5, [job("a", None)])
+        self.runs([], [], [record])
+        session = workflow.GithubSession(self.root, self.config(), {})
+        session.start(self.gates(g=None), self.clock.now + 3600)
+        self.assertEqual([], session.close())
+        self.assertEqual([5], self.cancelled())
+        self.assertNotIn(self.BRANCH, self.refs())
+
+    def test_close_gives_up_on_a_run_that_stays_unlisted(self):
+        self.runs([])
+        session = workflow.GithubSession(self.root, self.config(), {})
+        session.start(self.gates(g=None), self.clock.now + 3600)
+        notes = session.close()
+        self.assertEqual(1, len(notes))
+        self.assertIn("ci.yml", notes[0])
+        self.assertLessEqual(self.clock.now, 1000.0 + workflow.GITHUB_RESERVE_SEC)
+
+    def hang_the_run_list(self):
+        def gh_runs(root, repository, name, sha, timeout):
+            self.clock.sleep(timeout)
+            return None, "no answer"
+        return mock.patch.object(workflow, "gh_runs", gh_runs)
+
+    def test_a_hanging_run_list_leaves_time_to_delete_the_branch(self):
+        self.runs([])
+        session = workflow.GithubSession(self.root, self.config(), {})
+        session.start(self.gates(g=None), self.clock.now + 3600)
+        with self.hang_the_run_list():
+            notes = session.close()
+        self.assertEqual(1, len(notes), notes)
+        self.assertNotIn(self.BRANCH, self.refs())
+        self.assertLess(self.clock.now, 1000.0 + workflow.GITHUB_RESERVE_SEC)
+
+    def test_a_hanging_run_list_leaves_time_to_cancel_an_open_run(self):
+        record = self.github_run(5, [job("a", None)])
+        self.runs([record])
+        self.fake.answer("GET actions/workflows/o.yml/runs*", {"json": {"workflow_runs": []}})
+        session = workflow.GithubSession(self.root, self.config(), {})
+        session.start(self.gates(g="a") + [("h", {"command": "x", "github": {"workflow": "o.yml"}})],
+                      self.clock.now + 3600)
+        with self.hang_the_run_list():
+            notes = session.close()
+        self.assertEqual(1, len(notes), notes)
+        self.assertEqual([5], self.cancelled())
+        self.assertNotIn(self.BRANCH, self.refs())
+        self.assertLess(self.clock.now, 1000.0 + workflow.GITHUB_RESERVE_SEC)
+
+    def test_the_deletion_before_a_push_uses_the_same_time(self):
+        target = workflow.SnapshotTarget("origin", "url", self.BRANCH, self.commit)
+        with mock.patch.object(workflow, "delete_snapshot", lambda *args: self.clock.sleep(40)), \
+                mock.patch.object(workflow, "_checked_git") as git:
+            workflow.push_snapshot(self.root, self.config(), target, self.commit, 100)
+        self.assertEqual(60, git.call_args[0][2])
+
+    def test_the_branch_is_deleted_after_an_exception(self):
+        record = self.github_run(5, [job("a")], conclusion="success")
+        self.runs([], [record])
+        with self.assertRaises(KeyError):
+            self.session(self.gates(g=None), report=mock.Mock(side_effect=KeyError("boom")))
+        self.assertNotIn(self.BRANCH, self.refs())
+
+    def test_a_failed_cancel_and_deletion_are_only_notes(self):
+        record = self.github_run(5, [job("a", None)])
+        self.fake.answer("POST *", {"code": 1, "stderr": "gh: Forbidden (HTTP 403)"})
+        self.runs([], [record])
+
+        def report(*_):
+            self.run_git("-C", self.bare, "update-ref", self.BRANCH, self.head)
+
+        gates = self.gates(g=None)
+        gates[0][1]["timeoutSec"] = 1
+        self.session(gates, report=report)
+        self.assertEqual(2, len(self.notes), self.notes)
+        self.assertIn("HTTP 403", self.notes[0])
+        self.assertIn("was not deleted", self.notes[1])
+
+    def test_close_never_raises(self):
+        record = self.github_run(5, [job("a", None)])
+        self.runs([], [record])
+        session = workflow.GithubSession(self.root, self.config(), {})
+        session.start(self.gates(g=None), self.clock.now + 3600)
+        with mock.patch.object(workflow, "gh_runs", side_effect=RuntimeError("odd")), \
+                mock.patch.object(workflow, "delete_snapshot", side_effect=RuntimeError("worse")):
+            notes = session.close()
+        self.assertIn("odd", " ".join(notes))
+        self.assertIn("worse", " ".join(notes))
+
+
 if __name__ == "__main__":
     unittest.main()
