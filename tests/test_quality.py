@@ -3292,7 +3292,7 @@ class QualityCommandTest(GateProject):
         self.assertIn("disable-model-invocation: true\n", text)
         self.assertIn("allowed-tools: Bash(sh .claude/specloop/run.sh:*)", text)
         self.assertIn("argument-hint:", text)
-        self.assertIn('!`sh .claude/specloop/run.sh quality "$ARGUMENTS"`', text)
+        self.assertIn('!`sh .claude/specloop/run.sh quality --typed "$ARGUMENTS"`', text)
         self.assertNotIn("/sl-", text)
         self.assertIn("{{prefix}}", text)
 

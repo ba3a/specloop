@@ -2,7 +2,7 @@
 
 # GitHub gates
 
-A [quality gate](quality-gates.md) can be set to run on GitHub Actions instead of on your machine. The Stop hook pushes a snapshot of your work to a temporary branch, waits for the workflow and reads the results, while the other gates run locally. A manual [`/sl-quality run`](quality-gates.md#trying-gates-with-run) still runs every `command` locally.
+A [quality gate](quality-gates.md) can be set to run on GitHub Actions instead of on your machine. The Stop hook pushes a snapshot of your work to a temporary branch, waits for the workflow and reads the results, while the other gates run locally. A [manual run](#manual-runs) does the same outside the workflow.
 
 ## Configuration
 
@@ -131,6 +131,19 @@ The status of each run is read every `pollSec` seconds. A failed call is retried
 A run is cancelled as soon as no gate waits for it. At the end, also after an error, the open runs are cancelled and the temporary branch is deleted. 60 seconds of the budget, at most a quarter of a small one, are kept for this, so local gates get that much less.
 
 With `failFast`, the first failing `block` gate, local or GitHub, ends the waiting and cancels the runs. The first broken gate ends the waiting too. A gate without a result by then keeps its earlier one. With `failFast`, a failure wins over a GitHub gate that has no result, for example a job that GitHub cancelled: that gate is not broken, the phase is blocked and the run does not pause.
+
+## Manual runs
+
+[`/sl-quality run [gate...]`](quality-gates.md#trying-gates-with-run) sends each gate where the effective mode sends it. A flag overrides the mode for that call:
+
+- `--local` runs every gate here. It makes no `gh` call and no push.
+- `--github` sends every selected gate with a `github` block to GitHub, also in mode `"local"`. A named gate without a block is refused, and nothing runs. When no gate is named, such gates run here.
+
+A gate on GitHub needs everything in [Consent](#consent). Otherwise the command lists what is missing and runs nothing. Before a push, it prints a line that names the remote and the branch.
+
+A manual run reads `preexistingUntracked`, `baseRef`, `branch` and the ratchet baseline from `state.json`, and writes nothing to it. It reuses no earlier pass, but it uses an existing run of the same snapshot. `failFast` does not apply. `onUnavailable` does. The logs go to `run/quality-manual/`, and each result line names the place and the address of the run.
+
+`/sl-quality run --github` shows before a feature whether the gates pass on GitHub.
 
 ## Results
 

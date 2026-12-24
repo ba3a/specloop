@@ -1,6 +1,7 @@
 """Tests for GitHub gates: the effective mode, where a gate runs, and the consent and tools a start needs."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -378,9 +379,13 @@ class ModeGuardTest(ModeProject):
 
     def test_quoted_accept_and_advance_are_denied(self):
         for command in ('sh run.sh quality "accept"', "sh run.sh 'quality' 'accept'", 'sh run.sh "quality accept"',
-                        'sh run.sh "advance"'):
+                        'sh run.sh "advance"', "sh run.sh quality --typed accept",
+                        'sh run.sh quality "--typed" "accept"', 'sh run.sh quality "--typed accept"'):
             with self.subTest(command=command):
                 self.assertDenied(self.pretool(command))
+
+    def test_typed_does_not_hide_a_mode_change_from_the_guard(self):
+        self.assertDenied(self.pretool('sh run.sh quality --typed "mode local"', agent_id="sub-1"))
 
     def context(self, session="owner-chat"):
         out = workflow.handle_context(self.root, "UserPromptSubmit", {"session_id": session, "prompt": "hi"})
@@ -1932,6 +1937,185 @@ class StopTest(SessionProject, GateProject):
             self.stop()
         session.assert_not_called()
         self.assertEqual(([], []), (self.fake.calls(), self.reads()))
+
+
+class ManualRunTest(SessionProject, GateProject):
+    """`quality run`, with --local and --github."""
+
+    GATES = {"remote": {"command": "echo here > remote-ran", "runOn": "github", "github": {"jobs": ["a"]}},
+             "local": {"command": "echo here > local-ran"}}
+
+    def setUp(self):
+        super().setUp()
+        self.write_json("config.local.json", CONSENT)
+        self.reads = self.record_pushes()
+        quiet = mock.patch.object(sys, "stdout", io.StringIO())  # the announcement of a push
+        quiet.start()
+        self.addCleanup(quiet.stop)
+
+    def start(self, gates=None, mode="mixed", **github):
+        self.configure(gates or self.GATES,
+                       {"mode": mode, "github": dict({"workflow": "ci.yml", "pollSec": 100}, **github)})
+
+    def quality(self, args):
+        return workflow.cmd_quality(self.root, "run " + args)
+
+    def passes(self):
+        record = self.github_run(5, [job("a")], conclusion="success")
+        self.runs([], [record])
+        return record
+
+    def log(self, name):
+        return self.read(self.run_path("quality-manual", name + ".log"))
+
+    def pushed(self):
+        return [local for local, _ in self.reads() if local != "0" * 40]
+
+    def assert_nothing_left_this_machine(self):
+        self.assertEqual(([], []), (self.fake.calls(), self.reads()))
+
+    def test_the_typed_line_runs_no_gate(self):
+        self.start()
+        out = workflow.cmd_quality(self.root, "--typed run --github")
+        self.assertIn("Bash tool", out)
+        self.assertNotIn("\n", out)
+        self.assertEqual((False, False), (self.exists("remote-ran"), self.exists("local-ran")))
+        self.assert_nothing_left_this_machine()
+
+    def test_the_typed_line_without_arguments_shows_the_overview(self):
+        self.start()
+        self.assertEqual(workflow.cmd_quality(self.root, ""), workflow.cmd_quality(self.root, "--typed "))
+
+    def test_without_a_flag_each_gate_follows_the_mode_and_the_state_is_not_written(self):
+        self.configure({"seed": {"command": "exit 0"}})
+        self.start_implement()
+        self.start()
+        record = self.passes()
+        with open(os.path.join(self.base, "state.json"), "rb") as f:
+            before = f.read()
+        out = self.quality("")
+        with open(os.path.join(self.base, "state.json"), "rb") as f:
+            self.assertEqual(before, f.read())
+        self.assertIn("remote: pass, ", out)
+        self.assertIn("ran on GitHub, last GitHub run %s" % record["html_url"], out)
+        self.assertIn("ran locally", out)
+        self.assertEqual((False, True), (self.exists("remote-ran"), self.exists("local-ran")))
+        self.assertEqual(1, len(self.pushed()))
+        self.assertNotIn(self.BRANCH, self.refs())
+        self.assertIn(record["html_url"], self.log("remote"))
+        self.assertIn("spec.md", self.log("remote"))  # left out of the snapshot, as the state says
+        self.assertFalse(os.path.exists(self.run_path("quality", "remote.log")))
+
+    def test_local_makes_no_gh_call_and_no_push(self):
+        self.start(mode="github")
+        out = self.quality("--local")
+        self.assertIn("remote: pass", out)
+        self.assertEqual((True, True), (self.exists("remote-ran"), self.exists("local-ran")))
+        self.assert_nothing_left_this_machine()
+
+    def test_github_works_in_mode_local(self):
+        self.start(mode="local")
+        self.passes()
+        out = self.quality("--github")
+        self.assertIn("ran on GitHub", out)
+        self.assertEqual((False, True), (self.exists("remote-ran"), self.exists("local-ran")))
+        self.assertEqual(1, len(self.pushed()))
+
+    def test_github_refuses_a_named_gate_without_a_block(self):
+        self.start()
+        out = self.quality("--github remote local")
+        self.assertIn("Nothing ran: gate local has no github block", out)
+        self.assertFalse(self.exists("local-ran"))
+        self.assert_nothing_left_this_machine()
+
+    def test_a_github_block_that_is_not_an_object_breaks_the_gates(self):
+        os.remove(os.path.join(self.base, "config.local.json"))  # its object would replace the value
+        for block in ("origin", None):
+            self.configure(self.GATES, {"github": block})
+            out = self.quality("")
+            for name in self.GATES:
+                self.assertIn("%s: broken (invalid definition: quality.github must be an object" % name, out, block)
+        self.assert_nothing_left_this_machine()
+
+    def test_bad_flags_print_the_usage(self):
+        self.start()
+        for args in ("--local --github", "--remote", "-x local"):
+            self.assertIn("Usage:", self.quality(args), args)
+        self.assertFalse(self.exists("local-ran"))
+        self.assert_nothing_left_this_machine()
+
+    def test_the_push_is_announced_and_flushed_before_it(self):
+        self.start()
+        self.passes()
+        seen, reads = [], self.reads
+
+        class Out:
+            text = ""
+
+            def write(self, text):
+                self.text += text
+
+            def flush(self):
+                seen.append((self.text, reads()))
+
+        with mock.patch.object(sys, "stdout", Out()):
+            self.quality("remote")
+        text, pushes = seen[0]
+        self.assertIn("Pushing a snapshot to the branch specloop-ci/main on the remote origin", text)
+        self.assertEqual([], pushes)
+
+    def test_without_consent_nothing_runs(self):
+        os.remove(os.path.join(self.base, "config.local.json"))
+        for mode, args, source in (("mixed", "", "config.json"), ("local", "--github", "--github")):
+            self.start(mode=mode)
+            out = self.quality(args)
+            self.assertIn("Nothing ran:", out)
+            self.assertIn("from %s) needs quality.github.allowPush" % source, out)
+        self.assertFalse(self.exists("local-ran"))
+        self.assert_nothing_left_this_machine()
+
+    def test_a_failed_job_is_shown(self):
+        record = self.github_run(5, [job("a", "failure")], conclusion="failure")
+        self.runs([], [record])
+        self.fake.answer("GET actions/jobs/0/logs", {"text": "FAILED: boom\n"})
+        self.start()
+        out = self.quality("remote")
+        for text in ("remote: fail", "failed on GitHub", "### Job a", "FAILED: boom"):
+            self.assertIn(text, out)
+        self.assertIn("FAILED: boom", self.log("remote"))
+
+    def test_no_result_is_broken_or_runs_here(self):
+        self.start()
+        with mock.patch.object(workflow, "GH", [sys.executable, "-c", "import sys; sys.exit(1)"]):
+            self.fake.answer("*", {"code": 1, "stderr": "gh: HTTP 502"})
+            out = self.quality("remote")
+            self.assertIn("remote: broken", out)
+            self.assertIn("no result from GitHub", out)
+            self.assertFalse(self.exists("remote-ran"))
+            self.start(onUnavailable="local")
+            out = self.quality("remote")
+        self.assertIn("remote: pass", out)
+        self.assertIn("ran locally, GitHub gave no result", out)
+        self.assertTrue(self.exists("remote-ran"))
+        self.assertTrue(self.log("remote").startswith("[specloop] GitHub gave no result"))
+
+    def test_output_that_the_console_cannot_encode_is_still_printed(self):
+        self.write("tick.py", "import sys\nsys.stdout.buffer.write(b'tick \\xe2\\x9c\\x93')\nsys.exit(1)\n")
+        self.configure({"tick": {"command": '"%s" tick.py' % sys.executable.replace("\\", "/")}})
+        env = dict(os.environ, CLAUDE_PROJECT_DIR=self.root, PYTHONIOENCODING="ascii")
+        proc = subprocess.run([sys.executable, workflow.__file__, "quality", "run"], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertIn(b"tick ?", proc.stdout)
+
+    def test_a_refused_prefix_is_broken_and_the_other_gates_run(self):
+        self.start(branchPrefix="m", onUnavailable="local")
+        self.run_git("branch", "-m", "ain")
+        out = self.quality("")
+        self.assertIn("remote: broken", out)
+        self.assertIn("local: pass", out)
+        self.assertFalse(self.exists("remote-ran"))
+        self.assertEqual([], self.reads())
 
 
 if __name__ == "__main__":

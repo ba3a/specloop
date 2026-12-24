@@ -1,14 +1,14 @@
 ---
 description: "specloop: list the quality gates and set them up"
-argument-hint: [run [gate...]|init [preset]|mode [local|github|mixed [--save]]|accept]
+argument-hint: [run [--local|--github] [gate...]|init [preset]|mode [local|github|mixed [--save]]|accept]
 disable-model-invocation: true
 allowed-tools: Bash(sh .claude/specloop/run.sh:*)
 ---
-!`sh .claude/specloop/run.sh quality "$ARGUMENTS"`
+!`sh .claude/specloop/run.sh quality --typed "$ARGUMENTS"`
 
-Show the output above as it is, then summarize in one line what needs the user's attention, if anything. Do not run any other command or change any file, except as the next paragraph and the guided setup below say. The forms of /{{prefix}}quality are `run [gate...]`, `init [preset]`, `mode [local|github|mixed [--save]]` and `accept`.
+Show the output above as it is, then summarize in one line what needs the user's attention, if anything. Do not run any other command or change any file, except as the next paragraph and the guided setup below say. The forms of /{{prefix}}quality are `run [--local|--github] [gate...]`, `init [preset]`, `mode [local|github|mixed [--save]]` and `accept`.
 
-`quality run` may outlast the time limit of a `!` line, so when the arguments start with `run`, do not rely on the output above. Run `sh .claude/specloop/run.sh quality run` with the same gate names through the Bash tool instead, in the foreground, with a `timeout` long enough for the gates (up to 600000 ms), and show that output.
+`quality run` may outlast the time limit of a `!` line, so that line runs no gate. When the arguments start with `run`, run `sh .claude/specloop/run.sh quality run` with the same flags and gate names, each as its own word (for example `sh .claude/specloop/run.sh quality run --github tests`), through the Bash tool instead, in the foreground, with a `timeout` long enough for the gates (up to 600000 ms), and show that output. If gates on GitHub can take longer than that, set `run_in_background` and show the output when the command ends.
 
 ## Guided setup: `init`
 

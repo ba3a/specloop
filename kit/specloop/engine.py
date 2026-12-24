@@ -2266,10 +2266,10 @@ def _validate_quality(root, config, state):
     return errors
 
 
-def gate_definition_errors(root, config, selected, state=None):
+def gate_definition_errors(root, config, selected, state=None, mode=None):
     """{name: errors} for the selected gates whose definition is invalid now. The config may have changed since
     /sl-go validated it, so the Stop hook checks again; errors of the block's own keys count for every gate.
-    Never raises."""
+    `mode` replaces the effective mode. Never raises."""
     try:
         block = quality_block(config)
         common = _quality_key_errors(block)
@@ -2285,7 +2285,8 @@ def gate_definition_errors(root, config, selected, state=None):
         if git_users and not is_git_work_tree(root, config):
             for name, error in zip(git_users, _git_errors(git_users)):
                 problems.setdefault(name, []).append(error)
-        mode, source = effective_mode(root, config, state)
+        effective, source = effective_mode(root, config, state)
+        mode = mode or effective
         pushed = [name for name, gate in selected if gate_place(gate, mode) == "github"]
         if pushed:
             errors = _consent_errors(root, config, pushed, mode, source)
@@ -2747,7 +2748,7 @@ def _gate_exit(record):
     if record.get("timedOut"):
         return "timed out"
     if record.get("ranOn") == "github":
-        return "failed on GitHub"
+        return "no result from GitHub" if record.get("result") == "broken" else "failed on GitHub"
     if record["exitCode"] is None:
         return "could not be run"
     return "exit code %d" % record["exitCode"]
@@ -2886,8 +2887,10 @@ def is_protected_path(config, rel):
 
 
 # The patterns also match a quoted argument: the shell removes the quotes before the engine reads it.
-GUARDED_COMMANDS = re.compile(r"""run\.sh["']?\s+["']?(?:advance\b|quality["']?\s+["']?accept\b)""")
-MODE_COMMAND = re.compile(r"""run\.sh["']?\s+["']?quality["']?\s+["']?mode\b""")
+# `--typed` marks the `!` line of /quality; it must not hide the form after it.
+_QUALITY_CALL = r"""quality["']?\s+["']?(?:--typed["']?\s+["']?)?"""
+GUARDED_COMMANDS = re.compile(r"""run\.sh["']?\s+["']?(?:advance\b|%saccept\b)""" % _QUALITY_CALL)
+MODE_COMMAND = re.compile(r"""run\.sh["']?\s+["']?%smode\b""" % _QUALITY_CALL)
 
 
 def protected_fingerprint(root, key):
@@ -3419,10 +3422,10 @@ def _github_gate_run(root, config, state, session, name, gate, decision, url, du
 FALLBACK_OUTPUT = "[specloop] the command, run here:\n"
 
 
-def _fallback_gate_run(root, config, state, name, gate, tree, budget_left, unanswered, notes):
-    """(record, output) of a GitHub gate that got no result and runs its command here instead. `unanswered` is its
-    broken (record, output) and `notes` those of the session. A pass is stored under the local key."""
-    record, output = _local_gate_run(root, config, state, name, gate, tree, budget_left)
+def _fallback_gate_run(root, name, run, unanswered, notes, directory=QUALITY_DIR):
+    """(record, output) of a GitHub gate that got no result and ran its command here instead. `run` is that of the
+    command, `unanswered` the broken (record, output) from GitHub and `notes` those of the session."""
+    record, output = run
     if record.get("reused"):
         output = output.split(FALLBACK_OUTPUT, 1)[-1]  # not the reason of an earlier Stop
     reason = unanswered[0]["reason"]
@@ -3432,7 +3435,7 @@ def _fallback_gate_run(root, config, state, name, gate, tree, budget_left, unans
     if record["result"] == "broken":
         record["reason"] = "GitHub gave no result (%s), and the command gave none here: %s" % (reason, record["reason"])
     output = "[specloop] GitHub gave no result: %s\n%s%s%s%s" % (reason, unanswered[1], notes, FALLBACK_OUTPUT, output)
-    write_gate_log(root, name, output.encode("utf-8", "replace"))
+    write_gate_log(root, name, output.encode("utf-8", "replace"), directory)
     return record, output
 
 
@@ -3536,8 +3539,8 @@ def _split_gate_runs(root, config, state, selected, remote, tree, budget):
         if name in deferred:
             if any(_ends_gates(config, run[0]) for run in results.values()):
                 break
-            add(name, _fallback_gate_run(root, config, state, name, gate, tree,
-                                         lambda: budget - (_clock() - started), deferred[name], session_notes))
+            run = _local_gate_run(root, config, state, name, gate, tree, lambda: budget - (_clock() - started))
+            add(name, _fallback_gate_run(root, name, run, deferred[name], session_notes))
     return finished()
 
 
@@ -4406,10 +4409,12 @@ def _no_result(reason):
 
 class GithubSession:
     """All gates of one Stop that run on GitHub: one snapshot, at most one push, one run per workflow that they
-    share. Call start(), then wait(), and close() in a finally. No lock is held."""
+    share. Call start(), then wait(), and close() in a finally. `announce(target)` is called before a push. No lock
+    is held."""
 
-    def __init__(self, root, config, state):
+    def __init__(self, root, config, state, announce=None):
         self.root, self.config, self.state = root, config, state
+        self.announce = announce
         self.settings = dict(GITHUB_DEFAULTS, **quality_block(config).get("github", {}))
         self.gates, self.runs = [], []
         self.repository = self.target = self.commit = None
@@ -4511,6 +4516,8 @@ class GithubSession:
         try:
             if self._left() <= 0:
                 raise NoResult("the time budget for all gates (quality.timeoutSec) is used up before the push")
+            if self.announce:
+                self.announce(self.target)
             push_snapshot(self.root, self.config, self.target, self.commit, self._left())
         except NoResult as e:
             for gates, _ in missing.values():
@@ -5752,9 +5759,9 @@ def quality_tool_lines(root, config):
 def quality_usage(config):
     quality = cmd_name(config, "quality")
     return "\n".join([
-        "Usage: %s [run [gate...]|init [preset]|mode [local|github|mixed [--save]]|accept]" % quality,
+        "Usage: %s [run [--local|--github] [gate...]|init [preset]|mode [local|github|mixed [--save]]|accept]" % quality,
         "  %s                  list the gates, their last results and problems with the setup" % quality,
-        "  %s run [gate...]    run gates now, outside the workflow" % quality,
+        "  %s run [--local|--github] [gate...]   run gates now, outside the workflow" % quality,
         "  %s init [preset]    set up gates for this project" % quality,
         "  %s mode [local|github|mixed [--save]]   show or change where the gates run" % quality,
         "  %s accept           accept changes to protected files, the quality block and forbidden lines" % quality,
@@ -5916,20 +5923,24 @@ def manual_gate_run(root, config, state, name, gate, definition_errors, budget_l
     return record, output
 
 
-def manual_gate_line(record):
+def manual_gate_line(record, places=False):
+    """One gate of `quality run`. With `places`, the line says where it ran."""
     text = "  %s: %s" % (record["name"], record["result"])
     if record.get("reason"):
         text += " (%s)" % str(record["reason"]).strip().rstrip(".")
     text += ", %ss" % _seconds_text(record.get("durationSec", 0))
     if _metric_number(record.get("metric")) is not None:
         text += ", metric %s" % _number_text(record["metric"])
+    if places:
+        text += _ran_text(record)
     return text + ", log %s" % _rel("run", QUALITY_MANUAL_DIR, record["name"] + ".log")
 
 
 def manual_run_text(config, runs):
     """The output of `quality run`: a line per gate, then the end of the output of each gate that did not pass."""
     lines = ["Quality gates run now, outside the workflow (nothing was recorded):"]
-    lines += [manual_gate_line(record) for record, _ in runs]
+    places = has_github_gates(config)
+    lines += [manual_gate_line(record, places) for record, _ in runs]
     failing = [(r, o) for r, o in runs if r["result"] in ("fail", "warn", "broken")]
     shares = _shares([len(o.rstrip("\n")) for _, o in failing], config.get("maxOutputChars", 4000))
     for (record, output), share in zip(failing, shares):
@@ -5937,11 +5948,67 @@ def manual_run_text(config, runs):
     return "\n".join(lines)
 
 
+def announce_push(target):
+    print("[specloop] Pushing a snapshot to the branch %s on the remote %s." % (
+        target.ref[len("refs/heads/"):], target.remote), flush=True)
+
+
+def _manual_gate_runs(root, config, state, selected, remote, invalid, budget):
+    """The (record, output) pairs of `quality run`, in declared order. The gates named in `remote` run on GitHub
+    while the others run here. No pass is reused, no gate ends the run of the others and nothing is stored."""
+    results: Any = {}
+    answered: Any = {}  # what GitHub said; a log waits for the notes of close()
+    needed = [(name, gate) for name, gate in selected if name in remote and name not in invalid]
+    stand_in = {"phase": "manual"}
+    session = GithubSession(root, config, state, announce_push) if needed else None
+    notes, refused = "", False
+    started = _clock()
+
+    def report(name, decision, url):
+        answered[name] = _github_gate_run(root, config, stand_in, session, name, dict(needed)[name], decision, url,
+                                          _clock() - started)
+
+    def budget_left():
+        return budget - (_clock() - started) - (session.reserve if session else 0)
+
+    try:
+        if session:
+            try:
+                session.start(needed, started + budget)
+            except RefusedPrefix as e:
+                refused = True
+                for name, _ in needed:
+                    answered[name] = (gate_record(stand_in, name, "broken", None, 0, reason=e.reason),
+                                      "[specloop] %s\n" % e.reason)
+        for name, gate in selected:
+            if name not in remote or name in invalid:
+                results[name] = manual_gate_run(root, config, state, name, gate, invalid.get(name), budget_left())
+        if session and not refused:
+            session.wait(report)
+    finally:
+        if session:
+            notes = "".join("[specloop] %s\n" % note for note in session.close())
+    for name, gate in needed:
+        record, output = answered[name]
+        if record["result"] == "broken" and session and session.settings["onUnavailable"] == "local" and not refused:
+            run = manual_gate_run(root, config, state, name, gate, None, budget - (_clock() - started))
+            results[name] = _fallback_gate_run(root, name, run, answered[name], notes, QUALITY_MANUAL_DIR)
+        else:
+            log = output + "\n" + notes if notes else output
+            write_gate_log(root, name, log.encode("utf-8", "replace"), QUALITY_MANUAL_DIR)
+            results[name] = answered[name]
+    return [results[name] for name, _ in selected]
+
+
 def quality_run(root, config, args):
-    """/sl-quality run [gate...]: run the named gates, or all, now and in declared order, with the runner, the
-    exit-code and metric rules and the time budget of a run, but with no change to the workflow: no state write,
-    no iteration, no pause. Logs go to run/quality-manual/, never to run/quality/. `steps` and the phase are not
-    honoured. Takes no lock."""
+    """/sl-quality run [--local|--github] [gate...]: run the named gates, or all, now and in declared order, each
+    where the effective mode or the flag sends it, with the runner, the exit-code and metric rules and the time
+    budget of a run, but with no change to the workflow: no state write, no iteration, no pause. Logs go to
+    run/quality-manual/, never to run/quality/. `steps` and the phase are not honoured. Takes no lock."""
+    flags = {a for a in args if a.startswith("-")}  # no gate name starts with "-"
+    if flags - {"--local", "--github"} or len(flags) > 1:
+        return quality_usage(config)
+    args = [a for a in args if a not in flags]
     reason = unreadable_quality(config)
     if reason:
         return "Nothing ran: %s." % reason
@@ -5957,13 +6024,26 @@ def quality_run(root, config, args):
     except Exception:  # an unreadable state must not stop a gate from being tried
         state = {}
     selected = [(name, gate) for name, gate in gates.items() if not args or name in args]
-    invalid = gate_definition_errors(root, config, selected, state)
-    budget, started = quality_budget(root, config), _clock()
-    runs = []
-    for name, gate in selected:
-        runs.append(manual_gate_run(root, config, state, name, gate, invalid.get(name),
-                                    budget - (_clock() - started)))
-    return manual_run_text(config, runs)
+    mode, source = effective_mode(root, config, state)
+    if flags:
+        source = flags.pop()
+        mode = source[2:]
+    if source == "--github":
+        blockless = [name for name, gate in selected
+                     if name in args and not (isinstance(gate, dict) and isinstance(gate.get("github"), dict))]
+        if blockless:
+            return "Nothing ran: %s no github block, so %s cannot run on GitHub." % (
+                "gate %s has" % blockless[0] if len(blockless) == 1 else "gates %s have" % ", ".join(blockless),
+                "it" if len(blockless) == 1 else "they")
+    remote = [name for name, gate in selected if gate_place(gate, mode) == "github"]
+    if remote:
+        errors = _push_errors(root, config, remote, mode, source)
+        if errors:
+            return "\n".join(["Nothing ran:"] + ["- " + e for e in errors])
+    # "local" leaves out the consent and work tree errors, which _push_errors has reported
+    invalid = gate_definition_errors(root, config, selected, state, mode="local")
+    return manual_run_text(config, _manual_gate_runs(root, config, state, selected, remote, invalid,
+                                                     quality_budget(root, config)))
 
 
 PRESETS_DIR = "presets"
@@ -6109,7 +6189,8 @@ QUALITY_FORMS = {"accept": quality_accept, "init": quality_init, "mode": quality
 
 
 def cmd_quality(root, args):
-    """/sl-quality: `args` is the argument string. Never raises."""
+    """/sl-quality: `args` is the argument string. Never raises. A leading `--typed` marks the `!` line of the
+    slash command, which runs no gate: a push there could be killed, and Claude runs the gates again."""
     config = {}
     try:
         config = load_config(root)
@@ -6117,8 +6198,13 @@ def cmd_quality(root, args):
             words = shlex.split(args or "")
         except ValueError as e:
             return "Cannot read the arguments (%s).\n%s" % (e, quality_usage(config))
+        typed = words[:1] == ["--typed"]
+        words = words[1:] if typed else words
         if not words:
             return quality_overview(root, config)
+        if typed and words[0] == "run":
+            return "[specloop] %s: the gates run through the Bash tool, not in this line." % cmd_name(
+                config, "quality run")
         handler = QUALITY_FORMS.get(words[0])
         return handler(root, config, words[1:]) if handler else quality_usage(config)
     except Exception as e:
@@ -6413,6 +6499,10 @@ def main(argv):
         if out:
             print(json.dumps(out))
         return 0
+    # Gate output can hold characters that the console encoding lacks; print "?" rather than lose the result.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure:
+        reconfigure(errors="replace")
     root = project_dir()
     if command == "update-check":
         cmd_update_check(root)

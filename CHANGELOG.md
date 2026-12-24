@@ -11,11 +11,14 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 - With `quality.github.onUnavailable` `"local"`, a gate that gets no result from GitHub runs its `command` locally, and its record keeps the reason. See [When GitHub gives no result](docs/github-gates.md#when-github-gives-no-result).
 - When the quality mode sends a gate to GitHub, `/sl-go` requires personal consent (`quality.github.allowPush` in `config.local.json`), `gh`, a git work tree and the configured remote. See [Consent](docs/github-gates.md#consent).
 - When a gate has a `github` block, `run/quality.md`, `/sl-status`, `/sl-quality` and the gate list of the agent show where each gate runs or ran. The failed jobs of a GitHub gate share the message limit. See [Where a gate ran](docs/github-gates.md#where-a-gate-ran).
+- `/sl-quality run` sends each gate where the mode sends it, and `--local` or `--github` overrides that for one call. It says before a push that it pushes. See [Manual runs](docs/github-gates.md#manual-runs).
 - `/sl-quality mode` shows where the gates run and switches the mode, for the run or in `config.local.json`. Claude may run it in the chat that owns the run, not in a subagent. See [Switching the mode](docs/github-gates.md#switching-the-mode).
 
 ### Fixed
 
 - PreToolUse now also denies the commands that only a person may run when their arguments are quoted.
+- A typed `/sl-quality run` now runs the gates once, through Bash, not also in the `!` line of the command.
+- A command no longer fails without output when a result holds a character that the console encoding lacks.
 - A gate no longer reuses an earlier pass when a file changed but kept its size and modification time, right after git wrote its index.
 
 ## [0.5.0] - 2026-12-22

@@ -134,7 +134,7 @@ class InstallTest(unittest.TestCase):
         install.install(self.root, test_command="make test", prefix="x-")
         with open(self.path(".claude", "commands", "x-quality.md"), encoding="utf-8") as f:
             text = f.read()
-        self.assertIn('run.sh quality "$ARGUMENTS"', text)
+        self.assertIn('run.sh quality --typed "$ARGUMENTS"', text)
         self.assertIn("/x-quality", text)
         self.assertNotIn("{{prefix}}", text)
         manifest = self.read_json(".claude", "specloop", "manifest.json")
