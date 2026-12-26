@@ -4,6 +4,8 @@ All notable changes to specloop are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-26
+
 ### Fixed
 
 - The failure message of a GitHub gate shows the failure instead of the cleanup of the job. The log of a failed job now ends at the last `##[error]` line of the runner, and a log that starts at `logFrom` keeps its start when the message is shortened. See [Where a gate ran](docs/github-gates.md#where-a-gate-ran).
