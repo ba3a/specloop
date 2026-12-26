@@ -996,6 +996,24 @@ class JobLogTest(ApiTest):
         self.assertEqual(expected, self.log(text))
         self.assertEqual(expected, self.log(text, "no such text"))
 
+    def test_ends_at_the_last_error_of_the_runner(self):
+        error = "##[error]Process completed with exit code 1."
+        text = self.stamped("setup", error, "failing tests:", "  test_a", error, "Post job cleanup.", "git config")
+        self.assertEqual("failing tests:\n  test_a\n" + error, self.log(text, "^failing"))
+        self.assertEqual("setup\n%s\nfailing tests:\n  test_a\n%s" % (error, error), self.log(text))
+
+    def test_long_cleanup_does_not_use_up_the_last_200_lines(self):
+        text = self.stamped("boom", "##[error]exit code 1", *("cleanup %d" % n for n in range(300)))
+        self.assertEqual("boom\n##[error]exit code 1", self.log(text))
+
+    def test_a_match_after_the_last_error_is_kept(self):
+        text = self.stamped("##[error]exit code 1", "summary: test_a", "end")
+        self.assertEqual("summary: test_a\nend", self.log(text, "^summary"))
+
+    def test_an_error_marker_inside_a_line_does_not_end_the_log(self):
+        text = self.stamped("prints ##[error] here", "after")
+        self.assertEqual("prints ##[error] here\nafter", self.log(text))
+
     def test_an_unreadable_log_says_so(self):
         for answer in ({"code": 1, "stderr": "gh: Not Found (HTTP 404)"}, {"text": ""}):
             self.fake.answer("*", answer)
@@ -1935,6 +1953,18 @@ class StopTest(SessionProject, GateProject):
         full = self.read(self.run_path("last-failure.md"))
         self.assertEqual(150, full.count("long line"))
         self.assertEqual(150, self.log("g").count("long line"))
+
+    def test_a_log_that_starts_at_log_from_keeps_its_start_when_it_is_cut(self):
+        self.long_log_of_two_failed_jobs(github={"jobs": ["*"], "logFrom": "^FAILED"})
+        self.fake.answer("GET actions/jobs/0/logs", {"text": "noise\nFAILED: test_a\n" + "trace\n" * 150 + "END OF A\n"})
+        reason = self.stop()["reason"]
+        for text in ("### Job a\nFAILED: test_a\ntrace", "...(truncated)", "### Job b", "boom in b"):
+            self.assertIn(text, reason)
+        for text in ("noise", "END OF A"):
+            self.assertNotIn(text, reason)
+        details = reason[reason.index("Quality gates failed"):reason.index("\n\nKeep working")]
+        self.assertLessEqual(len(details), 600)
+        self.assertIn("END OF A", self.log("g"))
 
     def test_a_warning_in_the_report_shows_every_failed_job(self):
         self.long_log_of_two_failed_jobs(level="warn")

@@ -2776,6 +2776,18 @@ def _clip_tail(text, size):
     return TRUNCATED + text[len(text) - (size - len(TRUNCATED)):] if size > len(TRUNCATED) else ""
 
 
+class LogFromStart(str):
+    """A job log that begins at the match of `logFrom`: the start is what matters, so clipping keeps it."""
+
+
+def _clip_body(body, size):
+    """The start of a LogFromStart, the end of any other text."""
+    if len(body) <= size or not isinstance(body, LogFromStart):
+        return _clip_tail(body, size)
+    mark = "\n" + TRUNCATED.rstrip("\n")
+    return body[:size - len(mark)] + mark if size > len(mark) else ""
+
+
 class GateOutput(str):
     """A gate output whose `parts`, (title, body) pairs, are clipped each on its own."""
 
@@ -2789,13 +2801,13 @@ class GateOutput(str):
 
 def clip_output(output, size):
     """The end of a gate's output, in at most `size` characters and without the last line break. The failed jobs
-    of a GitHub gate share the size, so that a long one cannot hide another."""
+    of a GitHub gate share the size, so that a long one cannot hide another; a LogFromStart keeps its start."""
     text = output.rstrip("\n")
     parts = getattr(output, "parts", None)
     if parts is None or len(text) <= size:
         return _clip_tail(text, size)
     shares = _shares([len(body) for _, body in parts], size - sum(len(title) for title, _ in parts))
-    return "".join(title + _clip_tail(body, share) for (title, body), share in zip(parts, shares))[:size]
+    return "".join(title + _clip_body(body, share) for (title, body), share in zip(parts, shares))[:size]
 
 
 def gate_failure(config, runs):
@@ -3407,7 +3419,7 @@ def _github_gate_run(root, config, state, session, name, gate, decision, url, du
             reason = "; ".join([reason] + notes)
         else:
             lines += notes
-    jobs = [("\n\n### Job %s\n" % job.get("name"), session.job_log(job, gate["github"].get("logFrom")).rstrip("\n"))
+    jobs = [("\n\n### Job %s\n" % job.get("name"), session.job_log(job, gate["github"].get("logFrom")))
             for job in decision.failed]
     if decision.outcome == "none":
         result = "broken"
@@ -3699,7 +3711,7 @@ def quality_report(config, state, records, outputs):
         shares = _shares([len(t.rstrip("\n")) for t in texts], limit)
         for record, text, share in zip(warned, texts, shares):
             lines += ["", "## Warning: %s" % record["name"], "",
-                      "The end of its output; the complete output is in `%s`." % _rel("run", QUALITY_DIR, record["name"] + ".log"),
+                      "A part of its output; the complete output is in `%s`." % _rel("run", QUALITY_DIR, record["name"] + ".log"),
                       "", _fenced(clip_output(text, share))]
     for extra in (quality_baseline_lines(config, state), quality_waived_lines(state), quality_accepted_lines(state)):
         if extra:
@@ -4203,6 +4215,7 @@ def github_repository(root, config, remote, timeout):
 GH_LOG_LINES = 200
 GH_LOG_FLAG = "--allow-escape-sequences"  # without it, gh 2.102.0 prints nothing for a log with colour codes
 _TERMINAL_CODES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])?")
+_RUNNER_ERROR = re.compile(r"^##\[error\].*", re.MULTILINE)  # the runner ends a failed step with such a line
 _LOG_TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?", re.MULTILINE)
 
 
@@ -4289,8 +4302,9 @@ def gh_cancel(root, repository, run_id, timeout):
 
 
 def gh_job_log(root, repository, job_id, log_from, timeout):
-    """The log of a job without timestamps and colour codes: from the first match of `log_from`, else the last
-    GH_LOG_LINES lines. A line that says so when the log cannot be read."""
+    """The log of a job without timestamps and colour codes: from the first match of `log_from` (a LogFromStart),
+    else the last GH_LOG_LINES lines. It ends at the last error of the runner, because the steps and the cleanup
+    after that say nothing about the failure. A line that says so when the log cannot be read."""
     path = "actions/jobs/%d/logs" % job_id
     output, error = _gh_api(root, repository, path, timeout, GH_LOG_FLAG)
     if output is None and "unknown flag" in error:
@@ -4300,9 +4314,10 @@ def gh_job_log(root, repository, job_id, log_from, timeout):
     text = _TERMINAL_CODES.sub("", output.decode("utf-8", "replace").replace("\ufeff", ""))
     text = _LOG_TIMESTAMP.sub("", "\n".join(LINE_BREAK.split(text))).rstrip("\n")
     match = re.search(log_from, text, re.MULTILINE) if log_from else None
-    if match:
-        return text[match.start():]
-    return "\n".join(text.split("\n")[-GH_LOG_LINES:])
+    start = match.start() if match else 0
+    ends = [error.end() for error in _RUNNER_ERROR.finditer(text, start)]
+    text = text[start:ends[-1] if ends else len(text)]
+    return LogFromStart(text) if match else "\n".join(text.split("\n")[-GH_LOG_LINES:])
 
 
 def gh_annotations(root, repository, job, timeout):
